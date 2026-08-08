@@ -23,9 +23,11 @@ var CSVHeader = []string{
 	"fec_type",
 	"file_name",
 	"file_size_bytes",
-	"symbol_size",
-	"chunk_size",
-	"max_packet_size",
+	"symbol_size",           // 固定1024B
+	"source_block_size",     // ChunkSize — symbols per source block (RaptorQ核心参数)
+	"repair_symbols",        // 修复符号数 = 总发送符号 - source_block_size
+	"redundancy_ratio_pct",  // 冗余比例(%) = (repair_symbols / source_block_size) * 100
+	"total_sent_symbols",    // 总发送符号数 = packets_received (去掉LCT头部后每个包就是一个符号)
 	"chunks_completed",
 	"expected_chunks",
 	"chunks_recovered",
@@ -36,6 +38,10 @@ var CSVHeader = []string{
 	"packets_received",
 	"expected_packets",
 	"packet_ratio_pct",
+	"source_block_symbols",
+	"repair_symbols",
+	"redundancy_ratio",
+	"total_symbols_sent",
 	"total_alloc_mem_bytes",
 	"peak_heap_mem_bytes",
 	"sys_mem_mb",
@@ -65,6 +71,10 @@ type TransferStats struct {
 	PacketsRecv     int64
 	ExpectedPkts    int64
 	PacketRatio     float64
+	SourceBlockSym  int64   // RaptorQ: 源块符号数（总基符号数）
+	RepairSymbols   int64   // RaptorQ: 修复符号数（预期总符号 - 源符号）
+	RedundancyRatio float64 // RaptorQ: 冗余比例
+	TotalSymbols    int64   // RaptorQ: 总发送符号数（预期）
 	MemTotalAlloc   uint64
 	MemPeakHeap     uint64
 	MemSys          uint64
@@ -76,9 +86,6 @@ type TransferStats struct {
 }
 
 func (r *Receiver) CollectStats(status string) TransferStats {
-	var memStatsEnd runtime.MemStats
-	runtime.ReadMemStats(&memStatsEnd)
-
 	finished := atomic.LoadUint32(&r.finishedChunks)
 	bytesWritten := atomic.LoadInt64(&r.currWritten)
 	receivedPkts := atomic.LoadInt64(&r.totalPackets)
@@ -119,6 +126,29 @@ func (r *Receiver) CollectStats(status string) TransferStats {
 		recovered = rq.GetRecoveredCount()
 	}
 
+	// 收集内存统计信息
+	var memStatsEnd runtime.MemStats
+	runtime.ReadMemStats(&memStatsEnd)
+
+	// 计算 RaptorQ 相关参数
+	// SourceBlockSymbols: 文件总基符号数 = ceil(fileSize / symbolSize)
+	// TotalSymbols: 预期总发送符号数 = expectedPackets（与发送端 RqEncoder.Encode 一致）
+	// RepairSymbols: 修复符号数 = TotalSymbols - SourceBlockSymbols
+	var sourceBlockSym, repairSymbols, totalSymbols int64
+	var redundancyRatio float64
+	if r.config.Type == decoder.DecoderRaptorQ {
+		redundancyRatio = r.config.RedundancyRatio
+		symSize := int64(r.config.SymbolSize)
+		if symSize > 0 {
+			sourceBlockSym = (int64(r.config.FileSize) + symSize - 1) / symSize
+		}
+		totalSymbols = r.expectedPackets
+		repairSymbols = totalSymbols - sourceBlockSym
+		if repairSymbols < 0 {
+			repairSymbols = 0
+		}
+	}
+
 	return TransferStats{
 		Timestamp:       time.Now(),
 		FdtID:           r.fdtID,
@@ -138,6 +168,10 @@ func (r *Receiver) CollectStats(status string) TransferStats {
 		PacketsRecv:     receivedPkts,
 		ExpectedPkts:    r.expectedPackets,
 		PacketRatio:     pktRatio,
+		SourceBlockSym:  sourceBlockSym,
+		RepairSymbols:   repairSymbols,
+		RedundancyRatio: redundancyRatio,
+		TotalSymbols:    totalSymbols,
 		MemTotalAlloc:   memStatsEnd.TotalAlloc - r.memStatsStart.TotalAlloc,
 		MemPeakHeap:     memStatsEnd.HeapAlloc,
 		MemSys:          memStatsEnd.Sys,
@@ -158,7 +192,9 @@ func (s TransferStats) toCSVRow() []string {
 		fmt.Sprintf("%d", s.FileSize),
 		fmt.Sprintf("%d", s.SymbolSize),
 		fmt.Sprintf("%d", s.ChunkSize),
-		fmt.Sprintf("%d", s.MaxPacketSize),
+		fmt.Sprintf("%d", s.RepairSymbols),
+		fmt.Sprintf("%.4f", s.RedundancyRatio),
+		fmt.Sprintf("%d", s.TotalSymbols),
 		fmt.Sprintf("%d", s.ChunksFinished),
 		fmt.Sprintf("%d", s.ExpectedChunks),
 		fmt.Sprintf("%d", s.ChunksRecovered),
@@ -169,6 +205,10 @@ func (s TransferStats) toCSVRow() []string {
 		fmt.Sprintf("%d", s.PacketsRecv),
 		fmt.Sprintf("%d", s.ExpectedPkts),
 		fmt.Sprintf("%.2f", s.PacketRatio),
+		fmt.Sprintf("%d", s.SourceBlockSym),
+		fmt.Sprintf("%d", s.RepairSymbols),
+		fmt.Sprintf("%.4f", s.RedundancyRatio),
+		fmt.Sprintf("%d", s.TotalSymbols),
 		fmt.Sprintf("%d", s.MemTotalAlloc),
 		fmt.Sprintf("%d", s.MemPeakHeap),
 		fmt.Sprintf("%d", s.MemSys/(1024*1024)),
@@ -184,10 +224,12 @@ func WriteTransferCSV(saveDir string, stats TransferStats) {
 	if !CsvEnabled {
 		return
 	}
-	if saveDir == "" {
-		saveDir = "."
+	csvDir := "results"
+	if err := os.MkdirAll(csvDir, 0755); err != nil {
+		log.Printf("[stats] Failed to create results directory: %v", err)
+		return
 	}
-	csvPath := filepath.Join(saveDir, "transfer_stats.csv")
+	csvPath := filepath.Join(csvDir, "transfer_stats.csv")
 
 	writeHeader := false
 	if _, err := os.Stat(csvPath); os.IsNotExist(err) {

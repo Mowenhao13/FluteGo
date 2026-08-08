@@ -135,9 +135,26 @@ type Receiver struct {
 	lastPacketEnd  int64     // 最后一个数据包接收完成的时间戳（nanoseconds），用于纯接收速率计算
 	memStatsStart  runtime.MemStats
 
-	// 单端口架构：异步数据包队列，避免阻塞 MetaReceiver 主循环
-	packetChan chan []byte
+	// 异步数据包队列：startFileDataListener → packetChan → worker → processPacket
+	packetChan chan *queuedPacket
 	packetWg   sync.WaitGroup
+
+	closed chan struct{} // 关闭信号，先于 packetChan 关闭，用于 EnqueuePooledPacket 优雅降级
+}
+
+// queuedPacket 包装数据包及其来源 pool，用于在处理完成后归还缓冲区。
+type queuedPacket struct {
+	data []byte
+	pool *sync.Pool // nil 表示非池化缓冲区（如 orphan buffer），无需归还
+}
+
+// PacketPool 是接收端共享的包缓冲区池，供 startFileDataListener 使用。
+// 通过复用缓冲区减少高吞吐下 GC 压力。
+var PacketPool = sync.Pool{
+	New: func() interface{} {
+		b := make([]byte, constant.MAX_PACKET_SIZE)
+		return b
+	},
 }
 
 // WriteRequest 写入请求结构
@@ -225,10 +242,8 @@ func InitReceiver(mt *meta.MetaPkt, saveDir string, enableMd5 bool) (*Receiver, 
 	// 构建输出文件路径
 	outFilePath := saveDir + mt.File.Name
 	config := initDecoderConfig(mt, saveDir)
-	chunkSize := int64(config.ChunkSize)
-	if chunkSize <= 0 {
-		chunkSize = int64(constant.DefaultChunkSize)
-	}
+	// ChunkSize 现在是 symbol 数量，需要转换为字节数
+	chunkSize := int64(config.ChunkSize) * int64(config.SymbolSize)
 	chunkCount := uint32((mt.File.TransferLen + uint64(chunkSize) - 1) / uint64(chunkSize))
 	if chunkCount == 0 {
 		chunkCount = 1
@@ -257,10 +272,8 @@ func calcExpectedPackets(config decoder.DecoderConfig, chunkCount uint32) int64 
 		return int64(chunkCount) * int64(config.DataShards+config.ParityShards)
 
 	case decoder.DecoderNoCode, decoder.DecoderRaptorQ:
-		chunkSize := int64(config.ChunkSize)
-		if chunkSize <= 0 {
-			chunkSize = int64(constant.DefaultChunkSize)
-		}
+		// ChunkSize 现在是 symbol 数量，需要转换为字节数
+		chunkBytes := int64(config.ChunkSize) * int64(config.SymbolSize)
 		symSize := int64(config.SymbolSize)
 		if symSize <= 0 {
 			symSize = 1
@@ -270,20 +283,20 @@ func calcExpectedPackets(config decoder.DecoderConfig, chunkCount uint32) int64 
 			return int64(chunkCount)
 		}
 
-		// 计算总基符号数（与发送端 RqEncoder 一致） = 每个完整chunk的符号数 + 最后一个chunk的符号数
+		// 计算总基符号数（与发送端 RqEncoder 一致）
 		totalBaseSymbols := int64(0)
 		for i := int64(0); i < int64(chunkCount); i++ {
-			var thisChunkSize int64
+			var thisChunkBytes int64
 			if i < int64(chunkCount)-1 {
-				thisChunkSize = chunkSize
+				thisChunkBytes = chunkBytes
 			} else {
 				// 最后一个chunk：剩余字节数
-				thisChunkSize = fileSize - i*chunkSize
-				if thisChunkSize <= 0 {
-					thisChunkSize = chunkSize
+				thisChunkBytes = fileSize - i*chunkBytes
+				if thisChunkBytes <= 0 {
+					thisChunkBytes = chunkBytes
 				}
 			}
-			baseSymbols := (thisChunkSize + symSize - 1) / symSize
+			baseSymbols := (thisChunkBytes + symSize - 1) / symSize
 			if baseSymbols <= 0 {
 				baseSymbols = 1
 			}
@@ -363,8 +376,9 @@ func newReceiver(outFilePath string, config decoder.DecoderConfig, fdtID uint8, 
 		enableMd5:      enableMd5,
 		finishChan:     make(chan struct{}),
 		OnComplete:     nil,
-		dataChan:       make(chan *WriteRequest, 2560), // 初始化缓冲通道（增大以容纳重组后大量回调）
-		packetChan:     make(chan []byte, 4096),        // 单端口架构：异步数据包队列
+		dataChan:       make(chan *WriteRequest, 10240), // 初始化缓冲通道（增大以容纳高吞吐场景下大量回调）
+		packetChan:     make(chan *queuedPacket, 32768), // 异步数据包队列（增大以容纳高吞吐场景）
+		closed:         make(chan struct{}),
 		writeRequestPool: sync.Pool{
 			New: func() interface{} {
 				return &WriteRequest{}
@@ -396,30 +410,69 @@ func newReceiver(outFilePath string, config decoder.DecoderConfig, fdtID uint8, 
 	return receiver, nil
 }
 
-// startPacketLoop 启动异步数据包消费循环（单端口架构）
-// 从 packetChan 读取数据包并调用 processPacket 处理，避免阻塞 MetaReceiver 主循环
+// startPacketLoop 启动异步数据包消费循环
+// 从 packetChan 读取 queuedPacket 并调用 processPacket 处理，避免阻塞接收主循环。
+// 使用多个 goroutine 并行处理，提高高吞吐下的解码吞吐量。
+// 处理完成后，如果缓冲区来自 pool，自动归还以减少 GC 压力。
 func (r *Receiver) startPacketLoop() {
-	r.packetWg.Add(1)
-	go func() {
-		defer r.packetWg.Done()
-		for data := range r.packetChan {
-			r.processPacket(context.Background(), nil, data)
-		}
-	}()
+	workers := runtime.NumCPU()
+	if workers < 4 {
+		workers = 4
+	}
+	if workers > 16 {
+		workers = 16 // 多 worker 提升高吞吐下的并发解码能力
+	}
+	for i := 0; i < workers; i++ {
+		r.packetWg.Add(1)
+		go func() {
+			defer r.packetWg.Done()
+			for qp := range r.packetChan {
+				r.processPacket(context.Background(), nil, qp.data)
+				// 归还池化缓冲区
+				if qp.pool != nil {
+					qp.pool.Put(qp.data[:cap(qp.data)])
+				}
+			}
+		}()
+	}
 }
 
-// EnqueuePacket 将数据包放入异步队列（单端口架构）
-// 由 MetaReceiver 的 dispatchFilePacket 调用，非阻塞
+// EnqueuePacket 将数据包放入异步队列（非池化，用于 orphan buffer 回放等场景）。
+// 非阻塞：队列满时立即丢弃。
 func (r *Receiver) EnqueuePacket(ctx context.Context, data []byte) error {
+	return r.EnqueuePooledPacket(ctx, data, nil)
+}
+
+// EnqueuePooledPacket 将数据包及其 pool 放入异步队列。
+// pool 非 nil 时，worker 处理完后会自动归还缓冲区。
+// 使用带超时的阻塞式入队，避免高吞吐下大量丢包。
+// NoCode 模式下丢一个包就导致 chunk 不完整，因此不能静默丢弃。
+func (r *Receiver) EnqueuePooledPacket(ctx context.Context, data []byte, pool *sync.Pool) error {
 	select {
-	case r.packetChan <- data:
+	case <-r.closed:
+		// 接收器已关闭，丢弃数据包
+		if pool != nil {
+			pool.Put(data[:cap(data)])
+		}
+		return fmt.Errorf("receiver closed for fdtID=%d", r.fdtID)
+	case r.packetChan <- &queuedPacket{data: data, pool: pool}:
 		return nil
-	default:
+	case <-time.After(500 * time.Millisecond):
+		// 超时丢弃，防止完全阻塞接收主循环
 		dropped := atomic.AddInt64(&r.totalDropped, 1)
 		if dropped <= 5 || dropped%1000 == 0 {
-			log.Printf("[Receiver] fdtID=%d: packet queue full, dropped %d packets", r.fdtID, dropped)
+			log.Printf("[Receiver] fdtID=%d: packet queue full after 500ms, dropped %d packets", r.fdtID, dropped)
+		}
+		// 队列满时也要归还缓冲区，避免泄漏
+		if pool != nil {
+			pool.Put(data[:cap(data)])
 		}
 		return fmt.Errorf("packet queue full for fdtID=%d", r.fdtID)
+	case <-ctx.Done():
+		if pool != nil {
+			pool.Put(data[:cap(data)])
+		}
+		return ctx.Err()
 	}
 }
 
@@ -478,6 +531,10 @@ func (r *Receiver) startWriterLoop() {
 				// 检查完成条件：chunk数够了，或者字节数够了
 				bytesWritten := atomic.LoadInt64(&r.currWritten)
 				shouldFinish := finished >= r.expectedChunks || bytesWritten >= int64(r.config.FileSize)
+				if shouldFinish {
+					log.Printf("[DIAG] fdtID=%d: shouldFinish TRUE: finished=%d expected=%d bytesWritten=%d fileSize=%d chunkIdx=%d",
+						r.fdtID, finished, r.expectedChunks, bytesWritten, r.config.FileSize, req.ChunkIdx)
+				}
 
 				var reportStatus uint8 = 0
 				if shouldFinish {
@@ -607,14 +664,18 @@ func (r *Receiver) OnDecodedData(data []byte, offset int64, chunkIdx uint32) err
 	req.Offset = offset
 	req.ChunkIdx = chunkIdx
 
-	// Debug: Check channel status
-	if len(r.dataChan) > cap(r.dataChan)*9/10 {
-		log.Printf("WARNING: Write queue nearly full: %d/%d. Receiver may block.", len(r.dataChan), cap(r.dataChan))
+	// dataChan 非阻塞发送，防止写入慢导致级联阻塞到 socket 读取
+	// 如果通道满，丢弃数据（文件可能不完整，但不会级联丢包）
+	// RaptorQ 模式下丢弃的 chunk 可通过 repair symbols 恢复
+	// NoCode 模式下丢弃的 chunk 会在超时后零填充
+	select {
+	case r.dataChan <- req:
+	default:
+		log.Printf("WARNING: Write queue FULL (%d/%d), dropping chunk %d. Backpressure avoided.",
+			len(r.dataChan), cap(r.dataChan), chunkIdx)
+		// 归还写入请求对象
+		r.writeRequestPool.Put(req)
 	}
-
-	// 直接发送到通道，减少逻辑判断和Timer开销
-	// 如果通道满，这里会阻塞，形成自然的背压，阻止接收端接收过快
-	r.dataChan <- req
 
 	// log.Printf("OnDecodedData: chunk %d, offset %d, len %d", chunkIdx, offset, len(data))
 	return nil
@@ -657,7 +718,7 @@ func (r *Receiver) showDecoderInfo() {
 	switch config.Type {
 	case decoder.DecoderRaptorQ, decoder.DecoderNoCode:
 		log.Printf("符号大小: %d bytes", config.SymbolSize)
-		log.Printf("Chunk大小: %d bytes", config.ChunkSize)
+		log.Printf("Chunk大小: %d symbols (%d bytes)", config.ChunkSize, int64(config.ChunkSize)*int64(config.SymbolSize))
 
 case decoder.DecoderReedSolomon:
 		log.Printf("数据分片: %d", config.DataShards)
@@ -726,6 +787,17 @@ func (r *Receiver) Start(ctx context.Context) error {
 // 接收器本身不持有 socket，仅负责超时监控、解码写入和完成回调。
 func (r *Receiver) RunPassive(ctx context.Context) error {
 	return r.runLifecycle(ctx, nil)
+}
+
+// StartWithConns 使用外部传入的连接启动接收器（独立端口模式）
+//
+// 每个文件有独立的 BASE_FILE_PORT socket，直接 readLoop 读取，
+// 不经过 StartMetaProgram 的 dispatcher，消除单端口瓶颈。
+func (r *Receiver) StartWithConns(ctx context.Context, conns []*sock.MsSocket) error {
+	if len(conns) == 0 {
+		return fmt.Errorf("no connections provided for fdtID %d", r.fdtID)
+	}
+	return r.runLifecycle(ctx, conns)
 }
 
 // runLifecycle 运行接收器生命周期：超时监控、等待完成、MD5 校验、资源清理。
@@ -810,6 +882,25 @@ func (r *Receiver) runLifecycle(ctx context.Context, conns []*sock.MsSocket) err
 					log.Printf("fdtID(%d): DATA IDLE TIMEOUT (%ds) — written %d/%d bytes (%.1f%%), %d/%d chunks, received %d bytes in %d packets",
 					r.fdtID, constant.IDLE_DATA_TIMEOUT, got, int64(r.config.FileSize), float64(got)*100/float64(int64(r.config.FileSize)), chunks, r.expectedChunks,
 					atomic.LoadInt64(&r.totalReceived), atomic.LoadInt64(&r.totalPackets))
+					// 超时时自动补全缺失的 chunk（用零填充），使文件能被完整写入
+					if chunks < r.expectedChunks {
+						missing := r.expectedChunks - chunks
+						chunkBytes := int64(r.config.ChunkSize) * int64(r.config.SymbolSize)
+						zeroBuf := make([]byte, chunkBytes)
+						for missingIdx := uint32(r.expectedChunks) - missing; missingIdx < r.expectedChunks; missingIdx++ {
+							offset := int64(missingIdx) * chunkBytes
+							// 最后一个 chunk 可能小于 chunkBytes
+							writeLen := chunkBytes
+							if offset+writeLen > int64(r.config.FileSize) {
+								writeLen = int64(r.config.FileSize) - offset
+							}
+							if writeLen > 0 {
+								r.outputFile.WriteAt(zeroBuf[:writeLen], offset)
+								atomic.AddInt64(&r.currWritten, writeLen)
+							}
+						}
+						log.Printf("fdtID(%d): zero-filled %d missing chunks to complete file", r.fdtID, missing)
+					}
 					r.MarkTimedOut()
 					stats := r.CollectStats("timeout")
 					go WriteTransferCSV(r.saveDir, stats)
@@ -850,10 +941,31 @@ func (r *Receiver) runLifecycle(ctx context.Context, conns []*sock.MsSocket) err
 	}
 
 	// 等待完成信号
+	// 增加 100ms 周期轮询，防止写入循环中 shouldFinish 因竞态未触发时永久阻塞
+	pollDone := make(chan struct{}, 1)
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if atomic.LoadUint32(&r.finishedChunks) >= r.expectedChunks ||
+					atomic.LoadInt64(&r.currWritten) >= int64(r.config.FileSize) {
+					r.closeOnce.Do(func() {
+						log.Printf("[DIAG] fdtID=%d: poll detected completion, forcing finish", r.fdtID)
+						close(r.finishChan)
+					})
+				}
+			case <-pollDone:
+				return
+			}
+		}
+	}()
 	select {
 	case <-sessionCtx.Done():
 	case <-r.finishChan: // 文件接收完成信号
 	}
+	close(pollDone)
 
 	if r.enableMd5 {
 		// 验证MD5
@@ -965,7 +1077,7 @@ func (r *Receiver) processPacket(ctx context.Context, msck *sock.MsSocket, data 
 		atomic.StoreInt64(&msck.LastUsed, now)
 	}
 	atomic.StoreInt64(&r.lastDataTime, now)
-	atomic.StoreInt64(&r.lastPacketEnd, now) // 记录最后一个包的接收时间，用于纯接收速率计算
+	atomic.StoreInt64(&r.lastPacketEnd, time.Now().UnixNano()) // 纳秒级，用于 recv duration 计算
 	atomic.AddInt64(&r.totalReceived, int64(n))
 	atomic.AddInt64(&r.totalPackets, 1)
 	if cp := pool.GetConnPool(); cp != nil {
@@ -1068,6 +1180,17 @@ func (r *Receiver) IsTimedOut() bool {
 //
 //	通过等待组确保写入循环完成后再关闭文件
 func (r *Receiver) Close() {
+	log.Printf("[DIAG] fdtID=%d: Receiver.Close() called, packetChan.len=%d, dataChan.len=%d, finishedChunks=%d, expectedChunks=%d",
+		r.fdtID, len(r.packetChan), len(r.dataChan), atomic.LoadUint32(&r.finishedChunks), r.expectedChunks)
+
+	// 先关闭 closed 信号，通知 EnqueuePooledPacket 停止入队
+	select {
+	case <-r.closed:
+		// 已关闭，跳过
+	default:
+		close(r.closed)
+	}
+
 	// 关闭数据包队列，停止异步消费循环
 	close(r.packetChan)
 	r.packetWg.Wait()

@@ -19,11 +19,10 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
 	"os"
+	"net"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 // ReceiverSystem 接收端系统
@@ -52,6 +51,7 @@ type ReceiverSystem struct {
 	enableMd5       bool
 	recvPool        *pool.ConnPool
 	metaConn        *sock.MsSocket
+	fileDataConn    *sock.MsSocket // 共享的文件数据连接（BASE_FILE_PORT=3400），所有文件数据包共用
 	targets         sync.Map
 	curReceived     sync.Map
 
@@ -64,6 +64,12 @@ type ReceiverSystem struct {
 	fdtPackets       uint64 // TOI=0 的 FDT 包数
 	fileDataPackets  uint64 // TOI>0 的文件数据包数
 	lctDecodeErrors  uint64 // LCT 头部解码失败数
+
+	// orphan 包缓存：fdtID -> *orphanBuffer
+	// 统一端口架构下，文件数据包可能在 Receiver 注册前到达，
+	// 这些包会被缓存，待 Receiver 注册后立即回放，避免窗口期丢包。
+	orphanBufs    sync.Map
+	orphanBufSize int // 每个 fdtID 最多缓存的 orphan 包数
 
 	FileReporter FileReporter
 	DestIP       string
@@ -193,6 +199,9 @@ func InitReceiverSystemWithMulticast(maxWorkers int32, destIP string, saveDir st
 	if s.recvPool == nil {
 		return nil, fmt.Errorf("pool not initialized")
 	}
+
+	// 设置 orphan 包缓存上限（每个 fdtID 最多缓存 4096 个包 = ~4MB 内存）
+	s.orphanBufSize = 4096
 
 	return s, nil
 }
@@ -360,9 +369,64 @@ type packetData struct {
 	data []byte
 }
 
+// orphanBuffer 缓存 Receiver 注册前到达的数据包
+type orphanBuffer struct {
+	mu     sync.Mutex
+	pkts   [][]byte // 缓存的完整数据包（含LCT头部）
+	max    int      // 最大缓存数
+}
+
+func newOrphanBuffer(maxSize int) *orphanBuffer {
+	return &orphanBuffer{
+		max: maxSize,
+	}
+}
+
+func (ob *orphanBuffer) add(data []byte) {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	if len(ob.pkts) >= ob.max {
+		return // 超过上限，丢弃
+	}
+	// 复制一份再缓存，避免外部引用导致数据竞争
+	buf := make([]byte, len(data))
+	copy(buf, data)
+	ob.pkts = append(ob.pkts, buf)
+}
+
+func (ob *orphanBuffer) replay(ctx context.Context, recv *receiver.Receiver) int {
+	ob.mu.Lock()
+	pkts := ob.pkts
+	ob.pkts = nil // 清空，不释放底层数组
+	count := len(pkts)
+	ob.mu.Unlock()
+
+	for _, pkt := range pkts {
+		recv.EnqueuePacket(ctx, pkt)
+	}
+	return count
+}
+
+func (ob *orphanBuffer) count() int {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	return len(ob.pkts)
+}
+
 // registerReceiver 注册一个活跃的文件接收器，用于单端口数据包分发。
 func (s *ReceiverSystem) registerReceiver(fdtID uint8, recv *receiver.Receiver) {
 	s.activeReceiverMap.Store(fdtID, recv)
+
+	// 回放缓存的 orphan 包
+	if bufVal, ok := s.orphanBufs.Load(fdtID); ok {
+		buf := bufVal.(*orphanBuffer)
+		n := buf.replay(context.Background(), recv)
+		if n > 0 {
+			log.Printf("[MetaReceiver] Replayed %d buffered orphan packets for fdtID=%d", n, fdtID)
+		}
+		s.orphanBufs.Delete(fdtID)
+	}
+
 	log.Printf("[MetaReceiver] Receiver registered for fdtID=%d", fdtID)
 }
 
@@ -372,21 +436,29 @@ func (s *ReceiverSystem) unregisterReceiver(fdtID uint8) {
 }
 
 // dispatchFilePacket 根据 TOI 将文件数据包分发给对应的 Receiver。
-// 通过 Receiver 的异步队列分发，避免阻塞 MetaReceiver 主接收循环。
-func (s *ReceiverSystem) dispatchFilePacket(ctx context.Context, toi uint32, data []byte) {
+// pool 非 nil 时表示 data 来自 sync.Pool，处理完后（或入队失败时）自动归还。
+func (s *ReceiverSystem) dispatchFilePacket(ctx context.Context, toi uint32, data []byte, pool *sync.Pool) {
 	fdtID := uint8(toi)
 	if recvVal, ok := s.activeReceiverMap.Load(fdtID); ok {
 		recv := recvVal.(*receiver.Receiver)
 		// 通过带缓冲的队列异步处理，避免 AddSymbol 或写入文件阻塞接收循环
-		if err := recv.EnqueuePacket(ctx, data); err != nil {
-			// 队列满时丢弃包
+		if err := recv.EnqueuePooledPacket(ctx, data, pool); err != nil {
+			// 队列满时丢弃包（EnqueuePooledPacket 已归还 pool buffer）
 			atomic.AddUint64(&s.droppedPackets, 1)
 		}
 	} else {
 		// Receiver 尚未注册（可能 FDT 还在处理中）
+		// 缓存到 orphan 缓冲区，注册后回放
 		cnt := atomic.AddUint64(&s.orphanPackets, 1)
+		bufVal, _ := s.orphanBufs.LoadOrStore(uint32(fdtID), newOrphanBuffer(s.orphanBufSize))
+		buf := bufVal.(*orphanBuffer)
+		buf.add(data)
+		// orphan buffer 会拷贝数据，归还 pool buffer
+		if pool != nil {
+			pool.Put(data[:cap(data)])
+		}
 		if cnt <= 5 || cnt%1000 == 0 {
-			log.Printf("[MetaReceiver] ORPHAN packet: TOI=%d (fdtID=%d) has no registered receiver (orphan #%d)", toi, fdtID, cnt)
+			log.Printf("[MetaReceiver] ORPHAN packet: TOI=%d (fdtID=%d), buffered=%d (orphan #%d)", toi, fdtID, buf.count(), cnt)
 		}
 	}
 }
@@ -415,205 +487,223 @@ func (s *ReceiverSystem) StartMetaProgram() {
 		defer s.wg.Done()
 		defer close(s.metaChan)
 
-		baseFilePort := constant.BASE_FILE_PORT
-		tempConn, err := s.recvPool.CreateFileConn(0, 1, baseFilePort)
-		if err != nil || len(tempConn) == 0 {
-			errMsg := fmt.Errorf("failed to create temp connection on port %d: %v", baseFilePort, err)
+		// 创建元数据连接（META_PORT = 3399）— 仅用于接收 FDT XML
+		metaPort := constant.META_PORT
+		metaConns, metaErr := s.recvPool.CreateFileConn(0, 1, metaPort)
+		if err := firstErr(metaErr); err != nil || len(metaConns) == 0 {
+			errMsg := fmt.Errorf("failed to create meta connection on port %d: %v", metaPort, firstErr(metaErr))
 			s.reportError(s.ctx, uint8(errs.LevelFatal), errMsg, 0)
 			return
 		}
+		metaConn := metaConns[0]
+		s.metaConn = metaConn
+		log.Printf("[MetaReceiver] Meta receiver listening for FDT XML on port %d", metaPort)
 
-		conn := tempConn[0]
-		s.metaConn = conn
+		// 元数据读取循环 — 只收 FDT，独立简单读取，不与其他数据争抢
+		metaBuf := make([]byte, constant.META_BUF)
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			default:
+			}
 
-		// 增大 UDP 接收缓冲区，防止突发流量导致丢包。
-		// 注意：pool.createNewConn 已尝试设置更大的缓冲区（64MB→1MB），
-		// 这里不应缩小它，只在当前值过小时尝试增大。
-		// Windows 上 SO_RCVBUF 有系统上限，设置失败也不致命。
-		if err := conn.Socket.SetReadBuffer(16 * 1024 * 1024); err != nil {
-			log.Printf("[MetaReceiver] Warning: failed to enlarge receive buffer to 16MB: %v", err)
-		}
-
-		log.Printf("[MetaReceiver] Unified port receiver listening on port %d", baseFilePort)
-
-		// 使用 channel 异步分发数据包，读取循环不阻塞
-		packetChan := make(chan packetData, 4096)
-
-		// 读取协程：尽可能快地从 socket 读取数据
-		readDone := make(chan struct{})
-		go func() {
-			defer close(readDone)
-			defer close(packetChan)
-
-			buf := make([]byte, constant.META_BUF)
-			for {
+			bytesRecvd, err := metaConn.Socket.ReadFromUDP(metaBuf)
+			if err != nil {
 				select {
 				case <-s.ctx.Done():
 					return
 				default:
 				}
-
-				bytesRecvd, err := conn.Socket.ReadFromUDP(buf)
-				if err != nil {
-					select {
-					case <-s.ctx.Done():
-						return
-					default:
-					}
-					if opErr, ok := err.(*net.OpError); ok && opErr.Err.Error() == "use of closed network connection" {
-						return
-					}
-					if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-						continue
-					}
-					continue
-				}
-
-				if bytesRecvd == 0 {
-					continue
-				}
-
-				// 复制数据并立即发送到处理 channel
-				data := make([]byte, bytesRecvd)
-				copy(data, buf[:bytesRecvd])
-
-				select {
-				case packetChan <- packetData{data: data}:
-				case <-s.ctx.Done():
+				if opErr, ok := err.(*net.OpError); ok && opErr.Err.Error() == "use of closed network connection" {
 					return
 				}
+				continue
 			}
-		}()
-
-		// 处理协程：从 channel 读取并路由数据包
-		var totalPackets uint64
-		// 定期统计日志：每 3 秒输出一次数据包接收/分发情况
-		statsTicker := time.NewTicker(3 * time.Second)
-		defer statsTicker.Stop()
-		go func() {
-			for {
-				select {
-				case <-s.ctx.Done():
-					return
-				case <-statsTicker.C:
-					tp := atomic.LoadUint64(&totalPackets)
-					if tp == 0 {
-						continue
-					}
-					fdt := atomic.LoadUint64(&s.fdtPackets)
-					fdp := atomic.LoadUint64(&s.fileDataPackets)
-					orph := atomic.LoadUint64(&s.orphanPackets)
-					drop := atomic.LoadUint64(&s.droppedPackets)
-					lctErr := atomic.LoadUint64(&s.lctDecodeErrors)
-					log.Printf("[MetaReceiver] STATS: total=%d, fdt=%d, fileData=%d, orphan=%d, dropped=%d, lctErr=%d",
-						tp, fdt, fdp, orph, drop, lctErr)
-				}
+			if bytesRecvd == 0 {
+				continue
 			}
-		}()
 
-		for pkt := range packetChan {
-			totalPackets++
-			data := pkt.data
+			data := make([]byte, bytesRecvd)
+			copy(data, metaBuf[:bytesRecvd])
 
 			if len(data) < meta.LCTHeaderLength {
 				continue
 			}
 
 			var lctHeader meta.LCTHeader
-			if err := lctHeader.Decode(data[:meta.LCTHeaderLength]); err != nil {
-				cnt := atomic.AddUint64(&s.lctDecodeErrors, 1)
-				if cnt <= 3 {
-					log.Printf("[MetaReceiver] LCT decode failed (#%d): %v, first bytes=% x", cnt, err, data[:min(len(data), 24)])
-				}
+			if lctHeader.Decode(data[:meta.LCTHeaderLength]) != nil {
+				continue
+			}
+			if lctHeader.TOI != meta.TOIFDT {
 				continue
 			}
 
-			if lctHeader.TOI == meta.TOIFDT {
-				atomic.AddUint64(&s.fdtPackets, 1)
-				// TOI=0: FDT XML
-				fdtXML := data[meta.LCTHeaderLength:]
+			fdtXML := data[meta.LCTHeaderLength:]
+			fdt, err := meta.DeserializeFDT(fdtXML)
+			if err != nil {
+				log.Printf("[MetaReceiver] Failed to deserialize FDT XML: %v", err)
+				continue
+			}
 
-				fdt, err := meta.DeserializeFDT(fdtXML)
-				if err != nil {
-					log.Printf("[MetaReceiver] Failed to deserialize FDT XML: %v", err)
-					continue
+			log.Printf("[MetaReceiver] Parsed FDT: FdtID=%d, Files=%d", fdt.FdtID, len(fdt.Files))
+
+			for _, file := range fdt.Files {
+				mt := &meta.MetaPkt{
+					File: &filedesc.FileDesc{
+						FdtID:           uint8(fdt.FdtID),
+						Name:            file.ContentLocation,
+						TransferLen:     file.TransferLength,
+						ContentLength:   file.ContentLength,
+						ContentType:     file.ContentType,
+						ContentEncoding: file.ContentEncoding,
+						Md5:             file.ContentMD5,
+						FileETag:        file.FileETag,
+					},
+					Oti: oti.Oti{
+						FECEncodingID:        fdt.FECOTIFECEncodingID,
+						SymbolSize:           fdt.FECOTIEncodingSymbolLength,
+						MaximumChunkSize:     fdt.FECOTIMaxSourceBlockLength,
+					},
+					TotalFiles: uint16(len(fdt.Files)),
 				}
 
-				log.Printf("[MetaReceiver] Parsed FDT: FdtID=%d, Files=%d", fdt.FdtID, len(fdt.Files))
-
-				for _, file := range fdt.Files {
-					mt := &meta.MetaPkt{
-						File: &filedesc.FileDesc{
-							FdtID:           uint8(fdt.FdtID),
-							Name:            file.ContentLocation,
-							TransferLen:     file.TransferLength,
-							ContentLength:   file.ContentLength,
-							ContentType:     file.ContentType,
-							ContentEncoding: file.ContentEncoding,
-							Md5:             file.ContentMD5,
-							FileETag:        file.FileETag,
-						},
-						Oti: oti.Oti{
-							FECEncodingID:        fdt.FECOTIFECEncodingID,
-							SymbolSize:           fdt.FECOTIEncodingSymbolLength,
-							MaximumChunkSize:     fdt.FECOTIMaxSourceBlockLength,
-						},
-						TotalFiles: uint16(len(fdt.Files)),
-					}
-
-					if file.FECOTIFECEncodingID != 0 {
-						mt.Oti.FECEncodingID = file.FECOTIFECEncodingID
-					}
-					if file.FECOTIEncodingSymbolLength != 0 {
-						mt.Oti.SymbolSize = file.FECOTIEncodingSymbolLength
-					}
-					if file.FECOTIMaxSourceBlockLength != 0 {
-						mt.Oti.MaximumChunkSize = file.FECOTIMaxSourceBlockLength
-					}
-
-					log.Printf("[MetaReceiver] Processing file: %s (FdtID: %d, TOI: %d, SymbolSize: %d, ChunkSize: %d)",
-						mt.File.Name, mt.File.FdtID, file.TOI, mt.Oti.SymbolSize, mt.Oti.MaximumChunkSize)
-
-					select {
-					case s.metaChan <- mt:
-					case <-s.ctx.Done():
-						return
-					}
+				if file.FECOTIFECEncodingID != 0 {
+					mt.Oti.FECEncodingID = file.FECOTIFECEncodingID
 				}
-			} else {
-				fdp := atomic.AddUint64(&s.fileDataPackets, 1)
-				// 前 3 个文件数据包打印日志，帮助诊断
-				if fdp <= 3 {
-					log.Printf("[MetaReceiver] File data packet #%d: TOI=%d, len=%d, chunkIdx=%d, symbolID=%d",
-						fdp, lctHeader.TOI, len(data), lctHeader.ChunkIndex, lctHeader.SymbolID)
+				if file.FECOTIEncodingSymbolLength != 0 {
+					mt.Oti.SymbolSize = file.FECOTIEncodingSymbolLength
 				}
-				// TOI>0: 文件数据，根据 TOI 分发给对应 Receiver
-				s.dispatchFilePacket(s.ctx, lctHeader.TOI, data)
+				if file.FECOTIMaxSourceBlockLength != 0 {
+					mt.Oti.MaximumChunkSize = file.FECOTIMaxSourceBlockLength
+				}
+
+				log.Printf("[MetaReceiver] Processing file: %s (FdtID: %d, TOI: %d, SymbolSize: %d, ChunkSize: %d)",
+					mt.File.Name, mt.File.FdtID, file.TOI, mt.Oti.SymbolSize, mt.Oti.MaximumChunkSize)
+
+				select {
+				case s.metaChan <- mt:
+				default:
+					go func(mtPkt *meta.MetaPkt) {
+						select {
+						case s.metaChan <- mtPkt:
+						case <-s.ctx.Done():
+						}
+					}(mt)
+				}
 			}
 		}
-
-		log.Printf("[MetaReceiver] Reader stopped, total=%d, fdt=%d, fileData=%d, dropped=%d, orphan=%d, lctErr=%d",
-			totalPackets, atomic.LoadUint64(&s.fdtPackets), atomic.LoadUint64(&s.fileDataPackets),
-			atomic.LoadUint64(&s.droppedPackets), atomic.LoadUint64(&s.orphanPackets),
-			atomic.LoadUint64(&s.lctDecodeErrors))
 	}()
 }
 
-// StartFileProgram 启动文件接收管线。
+// firstErr 返回 error 切片中的第一个非 nil 值
+func firstErr(errs []error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
+
+}
+
+// startFileDataListener 启动共享的文件数据监听器（BASE_FILE_PORT=3400）
 //
-// # 描述
-//
-//	初始化固定数量的 receiverWorker，以并行方式消费 `metaChan` 中的元数据包。
-//
-// # 并发控制
-//
-//	通过常量 `constant.ReceiverWorkers` 控制工作协程数量。
+// 所有文件数据包（TOI>0）通过此连接统一接收，
+// 解析 LCT 头部后根据 TOI 通过 dispatchFilePacket 分发给对应的 Receiver。
+// 使用 sync.Pool 复用缓冲区，避免每包 make+copy 造成的 GC 压力。
+func (s *ReceiverSystem) startFileDataListener() {
+	filePort := constant.BASE_FILE_PORT
+
+	// 创建文件数据连接（BASE_FILE_PORT=3400），自动加入多播组
+	fileConns, connErrs := s.recvPool.CreateFileConn(255, 1, filePort)
+	for _, cerr := range connErrs {
+		if cerr != nil {
+			log.Printf("[FileDataListener] failed to create connection on port %d: %v", filePort, cerr)
+		}
+	}
+	if len(fileConns) == 0 {
+		log.Printf("[FileDataListener] FATAL: no file data connection created on port %d", filePort)
+		return
+	}
+	s.fileDataConn = fileConns[0]
+	log.Printf("[FileDataListener] listening for file data on port %d", filePort)
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		default:
+		}
+
+		// 从 pool 获取缓冲区，避免每包分配
+		buf := receiver.PacketPool.Get().([]byte)
+
+		bytesRecvd, err := s.fileDataConn.Socket.ReadFromUDP(buf)
+		if err != nil {
+			// 出错时归还缓冲区
+			receiver.PacketPool.Put(buf)
+			select {
+			case <-s.ctx.Done():
+				return
+			default:
+			}
+			if opErr, ok := err.(*net.OpError); ok && opErr.Err.Error() == "use of closed network connection" {
+				return
+			}
+			continue
+		}
+		if bytesRecvd == 0 {
+			receiver.PacketPool.Put(buf)
+			continue
+		}
+
+		if bytesRecvd < meta.LCTHeaderLength {
+			receiver.PacketPool.Put(buf)
+			continue
+		}
+
+		var lctHeader meta.LCTHeader
+		if err := lctHeader.Decode(buf[:meta.LCTHeaderLength]); err != nil {
+			atomic.AddUint64(&s.lctDecodeErrors, 1)
+			receiver.PacketPool.Put(buf)
+			continue
+		}
+
+		if lctHeader.TOI == meta.TOIFDT {
+			// TOI=0: FDT XML，由 MetaReceiver 处理，此处跳过
+			atomic.AddUint64(&s.fdtPackets, 1)
+			receiver.PacketPool.Put(buf)
+			continue
+		}
+
+		// TOI>0: 文件数据包
+		atomic.AddUint64(&s.fileDataPackets, 1)
+
+		// 直接传递 pool buffer 切片，无需 copy
+		// dispatchFilePacket → EnqueuePooledPacket → worker 处理完后自动归还
+		s.dispatchFilePacket(s.ctx, lctHeader.TOI, buf[:bytesRecvd], &receiver.PacketPool)
+	}
+}
+
 func (s *ReceiverSystem) StartFileProgram() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[FileDataListener] PANIC in StartFileProgram: %v", r)
+		}
+	}()
 	log.Printf("Using %d receiverWorkers", constant.ReceiverWorkers)
 	for i := 0; i < constant.ReceiverWorkers; i++ {
 		s.wg.Add(1)
 		go s.receiverWorker(i)
 	}
+
+	// 启动共享的文件数据监听器（端口 3400），所有文件数据包通过此连接接收并分发
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.startFileDataListener()
+	}()
 }
 
 // receiverWorker 循环读取元数据包并派发接收任务。
@@ -784,7 +874,7 @@ func (s *ReceiverSystem) runReceiver(mainCtx context.Context, task *meta.MetaPkt
 		}
 	}()
 
-	log.Printf("[runReceiver] fdtID=%d, file=%s (unified port mode)",
+	log.Printf("[runReceiver] fdtID=%d, file=%s (dedicated file port)",
 		fdtID, task.File.Name)
 
 	// 初始化接收器
@@ -831,7 +921,9 @@ func (s *ReceiverSystem) runReceiver(mainCtx context.Context, task *meta.MetaPkt
 		close(recvReportChan)
 	}
 
-	// 启动接收器（单端口被动模式，由 StartMetaProgram 统一分发数据包）
+	// 启动接收器（使用共享文件数据端口 BASE_FILE_PORT=3400）
+	// 文件数据包由 startFileDataListener 统一接收并通过 dispatchFilePacket 分发，
+	// 每个 Receiver 以被动模式运行，不持有独立 socket。
 	if err := recv.RunPassive(ctx); err != nil {
 		s.reportError(ctx, uint8(errs.LevelError), err, fdtID)
 		// 确保错误时通道被关闭
@@ -842,3 +934,5 @@ func (s *ReceiverSystem) runReceiver(mainCtx context.Context, task *meta.MetaPkt
 		}
 	}
 }
+
+// (end of runReceiver)

@@ -35,8 +35,7 @@ type SenderConfig struct {
 
 // ReceiverConfig holds receiver-side parameters.
 type ReceiverConfig struct {
-	SaveFileDir      string `json:"saveFileDir"`
-	DefaultChunkSize int    `json:"defaultChunkSize"` // 65536
+	SaveFileDir string `json:"saveFileDir"`
 }
 
 // ServerConfig holds API server parameters.
@@ -83,13 +82,12 @@ func Default() *Config {
 		},
 		Sender: SenderConfig{
 			SendFileDir:         "cmd/send_files/",
-			SendRedundancyRatio: 1.05,
+			SendRedundancyRatio: 1.15,
 			RateLimitMbps:       800,
 			StartSendWait:       2,
 		},
 		Receiver: ReceiverConfig{
-			SaveFileDir:      "", // 为空时由 utils.SelectSaveFileDir() 决定（$HOME/Downloads/）
-			DefaultChunkSize: 65536,
+			SaveFileDir: "", // 为空时由 utils.SelectSaveFileDir() 决定（$HOME/Downloads/）
 		},
 		Server: ServerConfig{
 			Port:    8080,

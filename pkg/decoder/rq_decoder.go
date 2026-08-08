@@ -46,15 +46,17 @@ func (r *RqDecoder) calRequiredSymbols(actualChunkSize uint32) uint16 {
 }
 
 func (r *RqDecoder) calChunkSize(chunkIdx uint32) uint32 {
-	startOffset := uint64(chunkIdx) * uint64(r.Config.ChunkSize)
+	// ChunkSize 现在是 symbol 数量，需要转换为字节数
+	chunkBytes := uint64(r.Config.ChunkSize) * uint64(r.Config.SymbolSize)
+	startOffset := uint64(chunkIdx) * chunkBytes
 	if startOffset >= r.Config.FileSize {
 		return 0
 	}
-	endOffset := startOffset + uint64(r.Config.ChunkSize)
+	endOffset := startOffset + chunkBytes
 	if endOffset > r.Config.FileSize {
 		return uint32(r.Config.FileSize - startOffset)
 	}
-	return r.Config.ChunkSize
+	return uint32(chunkBytes)
 }
 
 func (r *RqDecoder) getrqChunkDecoder(chunkIdx uint32) (*rqChunkDecoder, error) {
@@ -63,6 +65,7 @@ func (r *RqDecoder) getrqChunkDecoder(chunkIdx uint32) (*rqChunkDecoder, error) 
 		return nil, fmt.Errorf("无效的chunk索引: %d", chunkIdx)
 	}
 
+	// 先尝试 Load，避免不必要的 CreateDecoder 和资源浪费
 	if existing, exists := r.RqChunkDecoders.Load(chunkIdx); exists {
 		dec := existing.(*rqChunkDecoder)
 		dec.lastUsed = time.Now()
@@ -78,7 +81,9 @@ func (r *RqDecoder) getrqChunkDecoder(chunkIdx uint32) (*rqChunkDecoder, error) 
 	}
 
 	requiredSymbols := r.calRequiredSymbols(actualChunkSize)
-	startSeq := uint64(chunkIdx) * uint64(r.Config.ChunkSize)
+	// ChunkSize 现在是 symbol 数量，需要转换为字节数
+	chunkBytes := uint64(r.Config.ChunkSize) * uint64(r.Config.SymbolSize)
+	startSeq := uint64(chunkIdx) * chunkBytes
 
 	newrqChunkDecoder := &rqChunkDecoder{
 		decoder:   dec,
@@ -91,15 +96,9 @@ func (r *RqDecoder) getrqChunkDecoder(chunkIdx uint32) (*rqChunkDecoder, error) 
 
 	existing, loaded := r.RqChunkDecoders.LoadOrStore(chunkIdx, newrqChunkDecoder)
 	if loaded {
-		if dec, ok := existing.(*rqChunkDecoder); ok && dec != nil {
-			dec.lastUsed = time.Now()
-			if dec.decoded {
-				return nil, fmt.Errorf("chunk %d already decoded", chunkIdx)
-			}
-			return dec, nil
-		}
-		r.RqChunkDecoders.Store(chunkIdx, newrqChunkDecoder)
-		return newrqChunkDecoder, nil
+		// 另一个 goroutine 已抢先存储，丢弃新创建的 decoder（设为 nil 帮助 GC 回收）
+		newrqChunkDecoder.decoder = nil
+		return existing.(*rqChunkDecoder), nil
 	}
 	atomic.AddUint32(&r.DecoderCnt, 1)
 
@@ -107,8 +106,9 @@ func (r *RqDecoder) getrqChunkDecoder(chunkIdx uint32) (*rqChunkDecoder, error) 
 }
 
 func NewRqDecoder(config DecoderConfig, output OutputHandler) (*RqDecoder, error) {
-	if config.ChunkSize > 1024*1024*1024 {
-		return nil, fmt.Errorf("chunk大小超过限制: %d", config.ChunkSize)
+	// ChunkSize 现在是 symbol 数量，检查是否合理（最大 1M symbols）
+	if config.ChunkSize > 1024*1024 {
+		return nil, fmt.Errorf("chunk symbol count exceeds limit: %d", config.ChunkSize)
 	}
 
 	engine := raptorq.NewRaptorQ(uint32(config.SymbolSize))
@@ -145,20 +145,9 @@ func (r *RqDecoder) AddSymbol(chunkIdx uint32, symbolIdx uint32, data []byte) er
 
 	dec.received++
 
-	// 系统模式优化：如果已接收所有源符号，立即触发解码
-	// RaptorQ 系统模式下，源符号 (ESI < K) 是原始数据，收到所有源符号后可直接解码
-	// 检查是否已接收所有源符号（ESI < K 表示源符号）
-	allSourceSymbolsReceived := false
-	if dec.received >= int(dec.expected) {
-		// 检查是否所有接收到的符号都是源符号
-		allSourceSymbolsReceived = true
-		// 简化检查：如果接收数量等于预期数量，且最后一个符号是源符号
-		if symbolIdx < uint32(dec.expected) {
-			allSourceSymbolsReceived = true
-		}
-	}
-
-	if canTryDecode || allSourceSymbolsReceived {
+	// 仅依赖 RaptorQ 库的 canTryDecode 标志判断是否可解码
+	// 不能通过 received >= K 来判断源符号是否收齐，因为收到的符号可能包含冗余符号
+	if canTryDecode {
 		success, result, err := dec.decoder.Decode()
 		if err != nil {
 			return fmt.Errorf("解码失败: %v", err)
@@ -167,15 +156,17 @@ func (r *RqDecoder) AddSymbol(chunkIdx uint32, symbolIdx uint32, data []byte) er
 		if success {
 			if dec.received > int(dec.expected) {
 				extra := dec.received - int(dec.expected)
-				log.Printf("RaptorQ recovery: chunk %d decoded with %d extra symbols (received %d/%d)",
+				log.Printf("RaptorQ recovery: chunk %d decoded with %d extra symbols (received %d, source %d)",
 					chunkIdx, extra, dec.received, dec.expected)
 				atomic.AddUint32(&r.RecoveredChunks, 1)
-			} else if dec.received == int(dec.expected) {
+			} else {
 				log.Printf("RaptorQ systematic mode: chunk %d decoded with all source symbols (received %d/%d)",
 					chunkIdx, dec.received, dec.expected)
 			}
 
-			offset := int64(chunkIdx) * int64(r.Config.ChunkSize)
+			// ChunkSize 现在是 symbol 数量，需要转换为字节数
+			chunkBytes := int64(r.Config.ChunkSize) * int64(r.Config.SymbolSize)
+			offset := int64(chunkIdx) * chunkBytes
 			r.output.OnDecodedData(result, offset, chunkIdx)
 
 			dec.decoded = true
@@ -183,8 +174,8 @@ func (r *RqDecoder) AddSymbol(chunkIdx uint32, symbolIdx uint32, data []byte) er
 
 			atomic.AddUint32(&r.DecoderCnt, ^uint32(0))
 		} else {
-			log.Printf("RaptorQ recovery FAILED: chunk %d decode failed (received %d/%d symbols, need >=%d to retry)",
-				chunkIdx, dec.received, dec.expected, dec.expected)
+			log.Printf("RaptorQ recovery FAILED: chunk %d decode failed (received %d symbols, source %d)",
+				chunkIdx, dec.received, dec.expected)
 		}
 	}
 

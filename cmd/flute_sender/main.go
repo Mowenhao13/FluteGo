@@ -98,7 +98,7 @@ func main() {
 	_ = flag.Int("meta-port", 3399, "Meta port (deprecated, ignored)")
 	numPortsFlag := flag.Int("num-ports", 1, "Number of transfer ports")
 	sendFileDirFlag := flag.String("send-file-dir", "cmd/send_files/", "Directory for sent files")
-	sendRedundancyRatioFlag := flag.Float64("send-redundancy-ratio", 1.05, "Redundancy ratio")
+	sendRedundancyRatioFlag := flag.Float64("send-redundancy-ratio", 1.15, "Redundancy ratio")
 	rateLimitMbpsFlag := flag.Int("rate-limit-mbps", 500, "Rate limit in Mbps")
 	percentageFlag := flag.Int("percentage", 100, "Send percentage of total data (1-100, for loss recovery testing)")
 	startSendWaitFlag := flag.Int("start-send-wait", 1, "Seconds to wait before sending")
@@ -156,7 +156,8 @@ func main() {
 	// Set up API server.
 	srv := apiserver.New(cfg.Server.Port, "sender").
 		WithDestIP(cfg.DestIP).
-		WithFilePort(cfg.Network.BaseFilePort)
+		WithFilePort(cfg.Network.BaseFilePort).
+		WithSendRedundancyRatio(cfg.Sender.SendRedundancyRatio)
 
 	// Register setDestFn — lets the frontend update the destination IP at runtime.
 	srv.SetDestFunc(func(ip string) error {
@@ -168,7 +169,7 @@ func main() {
 	})
 
 	// Register send function.
-	srv.SetSendFunc(func(fileName string, data io.Reader, fecType string) (uint8, error) {
+	srv.SetSendFunc(func(fileName string, data io.Reader, fecType string, redundancyRatio float64) (uint8, error) {
 		currentDestIPMu.RLock()
 		destIP := currentDestIP
 		currentDestIPMu.RUnlock()
@@ -236,7 +237,7 @@ func main() {
 			defer p.CloseFileConn(fid)
 			defer f.Close()
 				defer os.Remove(savePath)
-			if err := SendFile(p, metaPkt, limiter, nil, nil, 1, srv, cfg.Sender.SendRedundancyRatio, *csvFlag); err != nil {
+			if err := SendFile(p, metaPkt, limiter, nil, nil, 1, srv, redundancyRatio, *csvFlag); err != nil {
 				log.Printf("[sendFn] SendFile error fdtID %d: %v", fid, err)
 			}
 		}()
@@ -329,12 +330,12 @@ func SendFile(p *pool.ConnPool, mt *meta.MetaPkt, limiter *rate.Limiter, onOverh
 	}
 	fileConn := fileConns[0]
 
-	destAddr := &net.UDPAddr{IP: net.ParseIP(p.DestIP), Port: mt.BasePort}
-	log.Printf("[SendFile] Sending FDT XML (%d bytes + %d LCT header) to %s:%d (unified port) ...",
+	metaAddr := &net.UDPAddr{IP: net.ParseIP(p.DestIP), Port: constant.META_PORT}
+	log.Printf("[SendFile] Sending FDT XML (%d bytes + %d LCT header) to %s:%d (meta port) ...",
 		len(fdtXML), len(lctBytes), p.DestIP, mt.BasePort)
 	// 重发 FDT XML 3 次，防止跨设备多播丢包导致接收端无法创建 Receiver
 	for i := 0; i < 3; i++ {
-		if _, wErr := fileConn.Socket.WriteToUDP(fdtPacket, destAddr); wErr != nil {
+		if _, wErr := fileConn.Socket.WriteToUDP(fdtPacket, metaAddr); wErr != nil {
 			return fmt.Errorf("Failed to send FDT XML: %v", wErr)
 		}
 		if i < 2 {
@@ -342,7 +343,7 @@ func SendFile(p *pool.ConnPool, mt *meta.MetaPkt, limiter *rate.Limiter, onOverh
 		}
 	}
 
-	log.Printf("[SendFile] FDT XML sent (3x for redundancy)")
+	log.Printf("[SendFile] FDT XML sent (3x for redundancy) to meta port %d", constant.META_PORT)
 	log.Printf("Sender will be started after %d seconds\n", constant.START_SEND_WAIT)
 	time.Sleep(constant.START_SEND_WAIT * time.Second)
 
@@ -386,11 +387,11 @@ func SendFile(p *pool.ConnPool, mt *meta.MetaPkt, limiter *rate.Limiter, onOverh
 func fecTypeToOti(fecType string) oti.Oti {
 	switch fecType {
 	case "RaptorQ":
-		return oti.NewRaptorQ(1400)
+		return oti.NewRaptorQ(1024) // SymbolSize = 1KB
 	case "ReedSolomon":
 		return oti.NewReedSolomon(12, 4)
 	default:
-		return oti.NewNoCode(1400)
+		return oti.NewNoCode(1024) // SymbolSize = 1KB
 	}
 }
 
@@ -436,18 +437,17 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 	log.Printf("[CLI] File: %s, Size: %d bytes (%.2f MB)", filepath.Base(filePath), fileInfo.Size(), fileSizeMB)
 
 	// Build OTI from FEC type
-	// Note: SymbolSize = maxPacketSize - 8 (8 bytes for seqNum header)
-	payloadSize := uint16(maxPacketSize - 8)
+	// SymbolSize = 1024 for RaptorQ/NoCode, MAX_PACKET_SIZE for ReedSolomon
 	var o oti.Oti
 	switch fecType {
 	case "RaptorQ":
-		o = oti.NewRaptorQ(payloadSize)
+		o = oti.NewRaptorQ(1024) // SymbolSize = 1KB
 	case "ReedSolomon":
 		o = oti.NewReedSolomon(12, 4)
 	default:
-		o = oti.NewNoCode(payloadSize)
+		o = oti.NewNoCode(1024) // SymbolSize = 1KB
 	}
-	log.Printf("[CLI] OTI: FEC=%d, Symbol=%d (payload), Chunk=%d",
+	log.Printf("[CLI] OTI: FEC=%d, Symbol=%d (payload), Chunk=%d (symbols)",
 		o.FECEncodingID, o.SymbolSize, o.MaximumChunkSize)
 
 	// Init connection pool (sender mode) - 统一端口，不再使用 meta port
@@ -519,12 +519,12 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 		log.Fatal("[CLI] No file connection available")
 	}
 	fileConn := fileConns[0]
-	destAddr := &net.UDPAddr{IP: net.ParseIP(destIP), Port: baseFilePort}
-	log.Printf("[CLI] Sending FDT XML (%d bytes + %d LCT header) to %s:%d (unified port) ...",
-		len(fdtXML), len(lctBytes), destIP, baseFilePort)
+	metaAddr := &net.UDPAddr{IP: net.ParseIP(destIP), Port: constant.META_PORT}
+	log.Printf("[CLI] Sending FDT XML (%d bytes + %d LCT header) to %s:%d (meta port) ...",
+		len(fdtXML), len(lctBytes), destIP, constant.META_PORT)
 	// 重发 FDT XML 3 次，防止跨设备多播丢包导致接收端无法创建 Receiver
 	for i := 0; i < 3; i++ {
-		if _, wErr := fileConn.Socket.WriteToUDP(fdtPacket, destAddr); wErr != nil {
+		if _, wErr := fileConn.Socket.WriteToUDP(fdtPacket, metaAddr); wErr != nil {
 			log.Fatalf("[CLI] Failed to send FDT XML: %v", wErr)
 		}
 		if i < 2 {
@@ -549,7 +549,7 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 		RedundancyRatio: sendRedundancyRatio, // From CLI flag, not constant!
 		MaxPacketSize:   uint16(maxPacketSize),
 	}
-	log.Printf("[CLI] Encoder config: ratio=%.2f, chunk=%d, symbol=%d",
+	log.Printf("[CLI] Encoder config: ratio=%.2f, chunk=%d (symbols), symbol=%d",
 		config.RedundancyRatio, config.ChunkSize, config.SymbolSize)
 
 	// Create rate limiter

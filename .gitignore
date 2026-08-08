@@ -10,6 +10,8 @@ test/tmp_recv/
 
 # Build output
 dist/
+/flute_sender
+/flute_receiver
 
 # Test data
 test_data/
@@ -34,7 +36,7 @@ test_files/
 *.a
 *.so
 *.dylib
-*.exe
+
 *.dll
 *.orig
 
@@ -42,8 +44,7 @@ test_files/
 *.go.bak
 vendor/
 go.sum.bak
-cmd/cmd/
-bin/
+cmd/
 .claude
 *.csv
 release/
@@ -51,3 +52,4 @@ release/
 *.zip
 *.txt
 ref/
+*.bin
