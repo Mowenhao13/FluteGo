@@ -7,8 +7,10 @@
 package filedesc
 
 import (
+	flutecrypto "FluteGo/pkg/crypto"
 	utils "FluteGo/pkg/utils"
 	"fmt"
+	"io"
 	"os"
 	"time"
 )
@@ -26,6 +28,10 @@ import (
 //   - `ContentType`: MIME 类型
 //   - `ContentEncoding`: 内容编码 (如 "identity", "gzip")
 //   - `Md5`: 文件 MD5 校验值
+//   - `SM3`: 文件 SM3 摘要
+//   - `Encrypted`: 是否启用 SM4-CTR 逐符号加密
+//   - `Priority`: 传输优先级 ("high"|"medium"|"low")
+//   - `SigVerified`: SM2 验签状态 ("none"|"verified"|"failed")
 //   - `FileETag`: 文件实体标签 (RFC 2616)
 //   - `CacheControl`: 缓存控制策略
 type FileDesc struct {
@@ -38,6 +44,10 @@ type FileDesc struct {
 	ContentType     string
 	ContentEncoding string
 	Md5             string
+	SM3             string
+	Encrypted       bool
+	Priority        string
+	SigVerified     string
 	FileETag        string
 	CacheControl    string
 }
@@ -51,13 +61,13 @@ type FileDesc struct {
 //
 // # 返回值
 //
-//   - `*FileDesc`: 包含路径、大小、MD5 等完整描述
-//   - `error`: 遇到打开、读取、MD5 计算等错误时返回
+//   - `*FileDesc`: 包含路径、大小、MD5、SM3 等完整描述
+//   - `error`: 遇到打开、读取、摘要计算等错误时返回
 //
 // # 处理流程
 //
 //  1. 获取文件属性
-//  2. 计算 MD5
+//  2. 单遍流式计算 MD5 与 SM3
 //  3. 检测内容类型
 //  4. 构建并返回描述结构
 func GetFileDesc(file *os.File, fdtID uint8) (*FileDesc, error) {
@@ -70,13 +80,16 @@ func GetFileDesc(file *os.File, fdtID uint8) (*FileDesc, error) {
 		return nil, os.ErrInvalid
 	}
 
-	md5, err := utils.CalculateMd5(file)
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	sm3Hex, md5Hex, err := flutecrypto.SM3AndMD5Reader(file)
 	if err != nil {
 		return nil, err
 	}
 
 	// 生成 ETag：使用 MD5 和修改时间
-	etag := GenerateETag(md5, info.ModTime())
+	etag := GenerateETag(md5Hex, info.ModTime())
 
 	fd := &FileDesc{
 		FdtID:           fdtID,
@@ -87,7 +100,10 @@ func GetFileDesc(file *os.File, fdtID uint8) (*FileDesc, error) {
 		ContentLength:   uint64(info.Size()),
 		ContentType:     utils.GetContentType(file),
 		ContentEncoding: "identity", // 默认无编码
-		Md5:             md5,
+		Md5:             md5Hex,
+		SM3:             sm3Hex,
+		Priority:        "medium",
+		SigVerified:     "none",
 		FileETag:        etag,
 		CacheControl:    "", // 可选,由调用方设置
 	}

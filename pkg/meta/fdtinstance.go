@@ -42,6 +42,10 @@ type FDTInstance struct {
 
 	// FluteGo 扩展: 会话参数
 	Session *FDTSession `xml:"flute:session,omitempty"`
+
+	// FluteGo 国密扩展: 批次 SM2 签名与签名者公钥
+	BatchSignature  string `xml:"Batch-Signature,attr,omitempty"`
+	SignerPublicKey string `xml:"Signer-Public-Key,attr,omitempty"`
 }
 
 // FDTFile 表示 FDT 中的文件元素 (RFC 6726 Section 3.4.2.2)
@@ -54,6 +58,11 @@ type FDTFile struct {
 	ContentEncoding string `xml:"Content-Encoding,attr,omitempty"`
 	ContentMD5      string `xml:"Content-MD5,attr,omitempty"`
 	FileETag        string `xml:"File-ETag,attr,omitempty"`
+
+	// FluteGo 安全与调度扩展属性
+	ContentSM3 string `xml:"Content-SM3,attr,omitempty"`
+	Encrypted  bool   `xml:"Encrypted,attr,omitempty"`
+	Priority   string `xml:"Priority,attr,omitempty"`
 
 	// Cache-Control (RFC 6726 Section 3.4.2.2)
 	// 格式: "no-cache", "max-stale", "max-age=3600", "expires=2024-12-31T23:59:59Z"
@@ -101,6 +110,14 @@ func DeserializeFDT(data []byte) (*FDTInstance, error) {
 		return nil, fmt.Errorf("unmarshal FDT XML: %w", err)
 	}
 	return &fdt, nil
+}
+
+// CanonicalSigningPayload 返回用于 SM2 批次签名/验签的规范化 XML 字节流（不包含签名属性本身）。
+func (f *FDTInstance) CanonicalSigningPayload() ([]byte, error) {
+	clone := *f
+	clone.BatchSignature = ""
+	clone.SignerPublicKey = ""
+	return clone.SerializeFDT()
 }
 
 // AddFile 添加文件到 FDT
