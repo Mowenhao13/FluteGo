@@ -3,15 +3,20 @@ package main
 import (
 	"FluteGo/constant"
 	"FluteGo/pkg/apiserver"
+	"FluteGo/pkg/audit"
 	"FluteGo/pkg/config"
+	flutecrypto "FluteGo/pkg/crypto"
 	"FluteGo/pkg/encoder"
 	"FluteGo/pkg/meta"
 	"FluteGo/pkg/oti"
 	"FluteGo/pkg/pool"
+	"FluteGo/pkg/redundancy"
+	"FluteGo/pkg/scheduler"
 	sender "FluteGo/pkg/sender"
 	"FluteGo/pkg/sock"
 	"FluteGo/pkg/web"
 	"context"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -28,6 +33,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/emmansun/gmsm/sm2"
 	"golang.org/x/time/rate"
 )
 
@@ -46,8 +52,78 @@ var (
 var nextFdtID atomic.Uint32
 var nextPort  atomic.Int32
 
-// sendSem 串行发送信号量，确保一次只发送一个文件
-var sendSem = make(chan struct{}, 1)
+type senderSecurityState struct {
+	mu          sync.RWMutex
+	sm4Enabled  bool
+	sm4KeyHex   string
+	sm2Sign     bool
+	sm2Priv     *sm2.PrivateKey
+	sm2PubHex   string
+}
+
+func (st *senderSecurityState) get() (sm4Enabled bool, sm4KeyHex string, sm2Sign bool, priv *sm2.PrivateKey, pubHex string) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.sm4Enabled, st.sm4KeyHex, st.sm2Sign, st.sm2Priv, st.sm2PubHex
+}
+
+func (st *senderSecurityState) toAPI() apiserver.SecurityConfig {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	mask := ""
+	if len(st.sm4KeyHex) >= 8 {
+		mask = st.sm4KeyHex[:4] + "****" + st.sm4KeyHex[len(st.sm4KeyHex)-4:]
+	} else if st.sm4KeyHex != "" {
+		mask = "****"
+	}
+	return apiserver.SecurityConfig{
+		SM4Enabled:     st.sm4Enabled,
+		SM4KeyMask:     mask,
+		SM4KeySet:      st.sm4KeyHex != "",
+		SM2SignEnabled: st.sm2Sign,
+		SM2VerifyMode:  "optional",
+		SM2PublicKey:   st.sm2PubHex,
+	}
+}
+
+func parsePriority(p string) scheduler.Priority {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "high":
+		return scheduler.PriorityHigh
+	case "low":
+		return scheduler.PriorityLow
+	default:
+		return scheduler.PriorityMedium
+	}
+}
+
+func normalizePriority(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "high":
+		return "high"
+	case "low":
+		return "low"
+	default:
+		return "medium"
+	}
+}
+
+func signFDTWithSM2(fdt *meta.FDTInstance, priv *sm2.PrivateKey, pubHex string) error {
+	if priv == nil || fdt == nil {
+		return nil
+	}
+	fdt.SignerPublicKey = pubHex
+	payload, err := fdt.CanonicalSigningPayload()
+	if err != nil {
+		return err
+	}
+	sig, err := flutecrypto.SignBatch(priv, payload)
+	if err != nil {
+		return err
+	}
+	fdt.BatchSignature = hex.EncodeToString(sig)
+	return nil
+}
 
 func ensurePool(destIP string) error {
 	poolMu.Lock()
@@ -91,11 +167,11 @@ func main() {
 	cliMode := flag.Bool("cli", false, "Run in CLI mode (no JSON config, no API server)")
 	destIPFlag := flag.String("dest-ip", "", "Destination IP address (required in CLI mode)")
 	filePathFlag := flag.String("file", "", "File to send (required in CLI mode)")
-	fecTypeFlag := flag.String("fec", "RaptorQ", "FEC type: NoCode, RaptorQ, ReedSolomon")
+	fecTypeFlag := flag.String("fec", "RaptorQ", "FEC type: NoCode, RaptorQ")
 	fdtIDFlag := flag.Int("fdt-id", 1, "File transfer ID (1-255, change per test to reuse receiver)")
 	maxPacketSizeFlag := flag.Int("max-packet-size", 1408, "Maximum UDP packet size")
-	baseFilePortFlag := flag.Int("base-file-port", 3400, "Base file transfer port")
-	_ = flag.Int("meta-port", 3399, "Meta port (deprecated, ignored)")
+	baseFilePortFlag := flag.Int("base-file-port", 3400, "Base unified file & FDT transfer port")
+	_ = flag.Int("meta-port", 3399, "Meta port (deprecated, unified on base-file-port 3400)")
 	numPortsFlag := flag.Int("num-ports", 1, "Number of transfer ports")
 	sendFileDirFlag := flag.String("send-file-dir", "cmd/send_files/", "Directory for sent files")
 	sendRedundancyRatioFlag := flag.Float64("send-redundancy-ratio", 1.15, "Redundancy ratio")
@@ -104,6 +180,14 @@ func main() {
 	startSendWaitFlag := flag.Int("start-send-wait", 1, "Seconds to wait before sending")
 	csvFlag := flag.Bool("csv", false, "Save transfer results to CSV file alongside the sent file")
 	mcastIfaceFlag := flag.String("mcast-iface", "", "Multicast outgoing interface IP (e.g. 192.168.0.5, required for cross-device multicast)")
+	encryptFlag := flag.Bool("encrypt", false, "Enable per-symbol SM4-CTR encryption")
+	sm4KeyFlag := flag.String("sm4-key", "", "SM4 128-bit key in 32-char hex")
+	sm2PrivFlag := flag.String("sm2-priv", "", "SM2 private key in 64-char hex for FDT batch signing")
+	sm2SignFlag := flag.Bool("sm2-sign", false, "Enable SM2 batch signature on FDT (auto-generates ephemeral key if --sm2-priv omitted)")
+	priorityFlag := flag.String("priority", "medium", "Transfer priority: high, medium, low")
+	auditLogFlag := flag.String("audit-log", "logs/sender_audit.jsonl", "Path to hash-chained sender audit log")
+	noBrowserFlag := flag.Bool("no-browser", false, "Do not auto-open browser in server mode")
+	gcStatsFlag := flag.Bool("gc-stats", false, "Print detailed GC, memory, RingBuffer, and agilePool stats")
 	flag.Parse()
 
 	if *cliMode {
@@ -121,7 +205,7 @@ func main() {
 		runCLISender(targetDestIP, *filePathFlag, *fecTypeFlag, uint8(*fdtIDFlag),
 			*maxPacketSizeFlag, *baseFilePortFlag, *numPortsFlag,
 			*sendFileDirFlag, *sendRedundancyRatioFlag, *rateLimitMbpsFlag, *percentageFlag, *startSendWaitFlag,
-			*csvFlag)
+			*csvFlag, *encryptFlag, *sm4KeyFlag, *sm2SignFlag, *sm2PrivFlag, *priorityFlag, *auditLogFlag, *gcStatsFlag)
 		return
 	}
 
@@ -153,6 +237,98 @@ func main() {
 	nextFdtID.Store(0)
 	nextPort.Store(int32(cfg.Network.BaseFilePort))
 
+	// 初始化发送端安全配置（支持命令行或环境变量，SM2 未配置时自动生成会话签名密钥）
+	secState := &senderSecurityState{
+		sm4Enabled: *encryptFlag,
+		sm4KeyHex:  strings.TrimSpace(*sm4KeyFlag),
+		sm2Sign:    *sm2SignFlag || *sm2PrivFlag != "",
+	}
+	if *sm2PrivFlag != "" {
+		priv, parseErr := flutecrypto.ParseSM2PrivateKeyHex(*sm2PrivFlag)
+		if parseErr != nil {
+			log.Fatalf("[security] invalid --sm2-priv: %v", parseErr)
+		}
+		secState.sm2Priv = priv
+		secState.sm2PubHex, _ = flutecrypto.MarshalSM2PublicKeyHex(&priv.PublicKey)
+	} else {
+		// 默认生成一个会话级 SM2 签名密钥对，便于开箱即用签名与验签
+		priv, genErr := flutecrypto.GenerateSM2KeyPair()
+		if genErr == nil {
+			secState.sm2Priv = priv
+			secState.sm2PubHex, _ = flutecrypto.MarshalSM2PublicKeyHex(&priv.PublicKey)
+			secState.sm2Sign = true
+		}
+	}
+
+	// 初始化链式审计日志
+	auditLogger, auditErr := audit.NewLogger(*auditLogFlag)
+	if auditErr != nil {
+		log.Printf("[audit] warning: cannot open sender audit log %s: %v", *auditLogFlag, auditErr)
+	} else {
+		defer auditLogger.Close()
+	}
+
+	// 初始化基于 agilePool/v2 的三级优先级调度器（高/中/低，同级严格 FIFO）
+	prioritySched := scheduler.NewPriorityScheduler(scheduler.Config{
+		MaxInFlight: 1,
+		PoolOptions: scheduler.PoolOptions{
+			MaxWorkers:        4,
+			TaskQueueSize:     64,
+			WarmIdleWorkers:   -1,
+			UseBacklogScaling: true,
+			CleanPeriod:       300 * time.Millisecond,
+		},
+	})
+	defer func() {
+		prioritySched.Close()
+		prioritySched.Wait()
+	}()
+
+	// 初始化 FDT 增量更新管理器（通过统一端口 3400 发布）
+	fdtMgr := sender.NewFDTManager(30*time.Second, sender.PublishModeObjectsBeingTransferred, func(fdt *meta.FDTInstance) error {
+		currentDestIPMu.RLock()
+		destIP := currentDestIP
+		currentDestIPMu.RUnlock()
+		if err := ensurePool(destIP); err != nil {
+			return err
+		}
+		poolMu.Lock()
+		p := globalPool
+		poolMu.Unlock()
+		if p == nil {
+			return fmt.Errorf("pool not initialized")
+		}
+		fdtXML, err := fdt.SerializeFDT()
+		if err != nil {
+			return err
+		}
+		lctHdr := meta.NewLCTHeader(meta.TOIFDT, 0, 0)
+		lctBytes, err := lctHdr.Encode()
+		if err != nil {
+			return err
+		}
+		pkt := make([]byte, len(lctBytes)+len(fdtXML))
+		copy(pkt[:len(lctBytes)], lctBytes)
+		copy(pkt[len(lctBytes):], fdtXML)
+
+		conns, _ := p.CreateFileConn(uint8(fdt.FdtID), 1, cfg.Network.BaseFilePort)
+		if len(conns) == 0 {
+			return fmt.Errorf("no unified port conn for FDT publish")
+		}
+		destAddr := &net.UDPAddr{IP: net.ParseIP(p.DestIP), Port: cfg.Network.BaseFilePort}
+		_, err = conns[0].Socket.WriteToUDP(pkt, destAddr)
+		return err
+	})
+	fdtMgr.SetSigner(func(fdt *meta.FDTInstance) error {
+		_, _, sm2Sign, priv, pubHex := secState.get()
+		if !sm2Sign || priv == nil {
+			return nil
+		}
+		return signFDTWithSM2(fdt, priv, pubHex)
+	})
+	fdtMgr.Start()
+	defer fdtMgr.Stop()
+
 	// Set up API server.
 	srv := apiserver.New(cfg.Server.Port, "sender").
 		WithDestIP(cfg.DestIP).
@@ -168,8 +344,104 @@ func main() {
 		return nil
 	})
 
-	// Register send function.
-	srv.SetSendFunc(func(fileName string, data io.Reader, fecType string, redundancyRatio float64) (uint8, error) {
+	// Register redundancy calculator hook using pkg/redundancy.
+	srv.SetRedundancyCalcFunc(func(req apiserver.RedundancyCalcRequest) (apiserver.RedundancyCalcResponse, error) {
+		symSz := req.SymbolSize
+		if symSz <= 0 {
+			symSz = 1024
+		}
+		chunkSyms := req.ChunkSymbols
+		if chunkSyms <= 0 {
+			chunkSyms = constant.DefaultChunkSize
+		}
+		res, err := redundancy.CalculateOptimalRedundancy(redundancy.CalcRequest{
+			FileSize:         uint64(req.FileSize),
+			SymbolSize:       uint32(symSz),
+			ChunkSymbols:     uint32(chunkSyms),
+			LossRate:         req.LossRate,
+			TargetFailProb:   req.TargetFailProb,
+			ActualTotalRatio: req.ActualRatio,
+		})
+		if err != nil {
+			return apiserver.RedundancyCalcResponse{}, err
+		}
+		return apiserver.RedundancyCalcResponse{
+			RecommendedRatio: res.MinTotalRatio,
+			RecommendedPct:   res.MinRedundancyRatio * 100,
+			SourceSymbols:    int(res.SourceSymbolsPerBlock),
+			MinSymbols:       int(res.TotalSymbolsPerBlock),
+			RepairSymbols:    int(res.TotalSymbolsPerBlock) - int(res.SourceSymbolsPerBlock),
+			AchievedFailProb: res.FileFailProb,
+			ActualRatio:      res.ActualTotalRatio,
+			WasteRatio:       res.BandwidthWasteRatio,
+			WastePct:         res.BandwidthWastePercent,
+			UnderProvisioned: res.RedundancyInsufficient,
+		}, nil
+	})
+
+	// Register security config hook.
+	srv.SetSecurityConfigFunc(
+		func() (apiserver.SecurityConfig, error) {
+			return secState.toAPI(), nil
+		},
+		func(upd apiserver.SecurityConfigUpdate) (apiserver.SecurityConfig, error) {
+			secState.mu.Lock()
+			if upd.SM4Enabled != nil {
+				secState.sm4Enabled = *upd.SM4Enabled
+			}
+			if upd.SM4KeyHex != nil && strings.TrimSpace(*upd.SM4KeyHex) != "" {
+				if _, err := flutecrypto.ParseSM4KeyHex(*upd.SM4KeyHex); err != nil {
+					secState.mu.Unlock()
+					return apiserver.SecurityConfig{}, err
+				}
+				secState.sm4KeyHex = strings.TrimSpace(*upd.SM4KeyHex)
+			}
+			if upd.SM2SignEnabled != nil {
+				secState.sm2Sign = *upd.SM2SignEnabled
+			}
+			secState.mu.Unlock()
+			return secState.toAPI(), nil
+		},
+	)
+
+	// Register audit logs hook.
+	srv.SetAuditLogsFunc(func() (apiserver.AuditLogsResponse, error) {
+		entries, err := audit.ReadEntries(*auditLogFlag, 200)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return apiserver.AuditLogsResponse{ChainValid: true, TamperedIndex: -1}, nil
+			}
+			return apiserver.AuditLogsResponse{}, err
+		}
+		vRes, vErr := audit.VerifyLog(*auditLogFlag)
+		chainValid := vErr == nil && (vRes == nil || vRes.Valid)
+		tamperedIdx := -1
+		if vRes != nil && !vRes.Valid && len(vRes.Errors) > 0 {
+			tamperedIdx = vRes.Errors[0].Line - 1
+		}
+		apiEntries := make([]apiserver.AuditEntry, 0, len(entries))
+		for i, e := range entries {
+			apiEntries = append(apiEntries, apiserver.AuditEntry{
+				Index:     i + 1,
+				Timestamp: e.Timestamp,
+				Event:     e.EventType,
+				FdtID:     e.FdtID,
+				FileName:  e.FileName,
+				Detail:    e.Detail,
+				PrevHash:  e.PrevHash,
+				Hash:      e.EntryHash,
+			})
+		}
+		return apiserver.AuditLogsResponse{
+			ChainValid:    chainValid,
+			TotalEntries:  len(apiEntries),
+			TamperedIndex: tamperedIdx,
+			Entries:       apiEntries,
+		}, nil
+	})
+
+	// Shared send handler supporting priority, SM4 encryption, and SM2 signing.
+	handleSendReq := func(req apiserver.SendRequest) (uint8, error) {
 		currentDestIPMu.RLock()
 		destIP := currentDestIP
 		currentDestIPMu.RUnlock()
@@ -178,39 +450,39 @@ func main() {
 			return 0, fmt.Errorf("pool: %w", err)
 		}
 
-		// Capture pool pointer while holding the lock.
 		poolMu.Lock()
 		p := globalPool
 		poolMu.Unlock()
 
-		// Save uploaded data to system temp dir, send完后删除
 		fid := uint8(nextFdtID.Add(1))
-		savePath := filepath.Join(os.TempDir(), filepath.Base(fileName))
+		if fid == 0 {
+			fid = uint8(nextFdtID.Add(1))
+		}
+		savePath := filepath.Join(os.TempDir(), fmt.Sprintf("flutego_send_%d_%s", fid, filepath.Base(req.FileName)))
 		f, err := os.Create(savePath)
 		if err != nil {
 			return 0, fmt.Errorf("cannot create file: %w", err)
 		}
-		if _, err := io.Copy(f, data); err != nil {
+		if _, err := io.Copy(f, req.Data); err != nil {
 			f.Close()
 			os.Remove(savePath)
 			return 0, fmt.Errorf("write error: %w", err)
 		}
 		f.Close()
 
-		// Re-open for reading.
 		f, err = os.Open(savePath)
 		if err != nil {
+			os.Remove(savePath)
 			return 0, fmt.Errorf("cannot open saved file: %w", err)
 		}
 
-		// RFC 6726 单端口架构：所有文件共用统一端口 3400
-		portBase := constant.BASE_FILE_PORT
+		portBase := cfg.Network.BaseFilePort
+		if portBase <= 0 {
+			portBase = constant.BASE_FILE_PORT
+		}
 		numPorts := uint8(constant.NUM_PORTS)
+		o := fecTypeToOti(req.FECType)
 
-		// Build OTI.
-		o := fecTypeToOti(fecType)
-
-		// Create connections.
 		conns, connErrs := p.CreateFileConn(fid, numPorts, portBase)
 		for _, cErr := range connErrs {
 			if cErr != nil {
@@ -219,30 +491,117 @@ func main() {
 		}
 		if len(conns) == 0 {
 			f.Close()
+			os.Remove(savePath)
 			return 0, fmt.Errorf("no connections available for fdtID %d", fid)
 		}
 
-		// Build MetaPkt.
 		metaPkt, err := meta.InitMetaPkt(f, o, portBase, uint16(numPorts), fid)
 		if err != nil {
 			f.Close()
+			os.Remove(savePath)
 			p.CloseFileConn(fid)
 			return 0, fmt.Errorf("meta init error: %w", err)
 		}
 
-		// Async send (does not block the HTTP handler).
-		go func() {
-			sendSem <- struct{}{}
-			defer func() { <-sendSem }()
+		prioStr := normalizePriority(req.Priority)
+		sm4Enabled, cfgKeyHex, sm2Sign, sm2Priv, sm2PubHex := secState.get()
+		useEncrypt := req.Encrypt || sm4Enabled
+		keyHex := strings.TrimSpace(req.SM4KeyHex)
+		if keyHex == "" {
+			keyHex = cfgKeyHex
+		}
+		var cipher *flutecrypto.SymbolCipher
+		if useEncrypt {
+			if keyHex == "" {
+				f.Close()
+				os.Remove(savePath)
+				p.CloseFileConn(fid)
+				return 0, fmt.Errorf("SM4 encryption enabled but no SM4 key configured")
+			}
+			cipher, err = flutecrypto.NewSymbolCipherHex(keyHex)
+			if err != nil {
+				f.Close()
+				os.Remove(savePath)
+				p.CloseFileConn(fid)
+				return 0, fmt.Errorf("invalid SM4 key: %w", err)
+			}
+		}
+
+		metaPkt.File.TOI = uint32(fid)
+		metaPkt.File.Priority = prioStr
+		metaPkt.File.Encrypted = useEncrypt
+
+		sigStatus := "none"
+		if sm2Sign && sm2Priv != nil {
+			sigStatus = "verified"
+		}
+		srv.State().RegisterFileEx(apiserver.TransferRecord{
+			FdtID:       fid,
+			Role:        "sender",
+			FileName:    metaPkt.File.Name,
+			FileSize:    int64(metaPkt.File.TransferLen),
+			FECType:     senderFECTypeName(metaPkt.Oti.FECEncodingID),
+			MD5:         metaPkt.File.Md5,
+			SM3:         metaPkt.File.SM3,
+			Status:      "pending",
+			Priority:    prioStr,
+			Encrypted:   useEncrypt,
+			SigVerified: sigStatus,
+		})
+
+		// 通过 FDTManager 注册增量更新条目
+		fdtMgr.SetOTI(o.FECEncodingID, o.SymbolSize, o.MaximumChunkSize)
+		fdtMgr.AddFile(meta.FDTFile{
+			ContentLocation: metaPkt.File.Name,
+			TOI:             uint32(fid),
+			TransferLength:  metaPkt.File.TransferLen,
+			ContentLength:   metaPkt.File.ContentLength,
+			ContentType:     metaPkt.File.ContentType,
+			ContentEncoding: metaPkt.File.ContentEncoding,
+			ContentMD5:      metaPkt.File.Md5,
+			ContentSM3:      metaPkt.File.SM3,
+			Encrypted:       useEncrypt,
+			Priority:        prioStr,
+			FileETag:        metaPkt.File.FileETag,
+		})
+
+		var signPriv *sm2.PrivateKey
+		if sm2Sign {
+			signPriv = sm2Priv
+		}
+
+		if subErr := prioritySched.Submit(parsePriority(prioStr), func() error {
 			defer p.CloseFileConn(fid)
 			defer f.Close()
-				defer os.Remove(savePath)
-			if err := SendFile(p, metaPkt, limiter, nil, nil, 1, srv, redundancyRatio, *csvFlag); err != nil {
-				log.Printf("[sendFn] SendFile error fdtID %d: %v", fid, err)
+			defer os.Remove(savePath)
+
+			sendErr := sendFileWithSecurity(p, metaPkt, limiter, nil, nil, 1, srv, req.RedundancyRatio, *csvFlag, cipher, signPriv, sm2PubHex, auditLogger)
+			if sendErr != nil {
+				log.Printf("[sendFn] SendFile error fdtID %d: %v", fid, sendErr)
+				srv.State().UpdateRecord(fid, func(r *apiserver.TransferRecord) {
+					r.Status = "failed"
+				})
 			}
-		}()
+			return sendErr
+		}); subErr != nil {
+			f.Close()
+			os.Remove(savePath)
+			p.CloseFileConn(fid)
+			return 0, fmt.Errorf("priority scheduler submit failed: %w", subErr)
+		}
 
 		return fid, nil
+	}
+
+	srv.SetSendExFunc(handleSendReq)
+	srv.SetSendFunc(func(fileName string, data io.Reader, fecType string, redundancyRatio float64) (uint8, error) {
+		return handleSendReq(apiserver.SendRequest{
+			FileName:        fileName,
+			Data:            data,
+			FECType:         fecType,
+			RedundancyRatio: redundancyRatio,
+			Priority:        "medium",
+		})
 	})
 	srv.WithUploadDir(cfg.Sender.SendFileDir)
 	srv.WithStaticContent(web.HTML)
@@ -259,7 +618,9 @@ func main() {
 	if cfg.Server.Enabled {
 		go srv.Start(ctx) //nolint:errcheck
 		time.Sleep(300 * time.Millisecond)
-		openBrowser(fmt.Sprintf("http://localhost:%d", cfg.Server.Port))
+		if !*noBrowserFlag {
+			openBrowser(fmt.Sprintf("http://localhost:%d", cfg.Server.Port))
+		}
 	}
 
 	// Wait for shutdown signal.
@@ -288,7 +649,11 @@ func sendData(p *pool.ConnPool, wsck *sock.MsSocket, data []byte, port int) erro
 }
 
 func SendFile(p *pool.ConnPool, mt *meta.MetaPkt, limiter *rate.Limiter, onOverhead func(int64), onProgress func(int64), maxConcurrentSends int, srv *apiserver.Server, redundancyRatio float64, csvEnabled bool) error {
-	// 构建 FDT XML 并通过统一端口发送
+	return sendFileWithSecurity(p, mt, limiter, onOverhead, onProgress, maxConcurrentSends, srv, redundancyRatio, csvEnabled, nil, nil, "", nil)
+}
+
+func sendFileWithSecurity(p *pool.ConnPool, mt *meta.MetaPkt, limiter *rate.Limiter, onOverhead func(int64), onProgress func(int64), maxConcurrentSends int, srv *apiserver.Server, redundancyRatio float64, csvEnabled bool, cipher *flutecrypto.SymbolCipher, sm2Priv *sm2.PrivateKey, sm2PubHex string, auditLogger *audit.Logger) error {
+	// 构建 FDT XML 并通过统一端口 3400 发送
 	fdt := meta.NewFDTInstance(uint32(mt.File.FdtID), 1, uint32(time.Now().Add(24*time.Hour).Unix()))
 	// 设置会话级 FEC-OTI (RFC 5052)，接收端依赖这些参数解码
 	fdt.FECOTIFECEncodingID = mt.Oti.FECEncodingID
@@ -302,9 +667,18 @@ func SendFile(p *pool.ConnPool, mt *meta.MetaPkt, limiter *rate.Limiter, onOverh
 		ContentType:     mt.File.ContentType,
 		ContentEncoding: mt.File.ContentEncoding,
 		ContentMD5:      mt.File.Md5,
+		ContentSM3:      mt.File.SM3,
+		Encrypted:       mt.File.Encrypted,
+		Priority:        mt.File.Priority,
 		FileETag:        mt.File.FileETag,
 	}
 	fdt.AddFile(fdtFile)
+
+	if sm2Priv != nil {
+		if err := signFDTWithSM2(fdt, sm2Priv, sm2PubHex); err != nil {
+			return fmt.Errorf("failed to SM2 sign FDT: %w", err)
+		}
+	}
 
 	fdtXML, fdtErr := fdt.SerializeFDT()
 	if fdtErr != nil {
@@ -330,12 +704,16 @@ func SendFile(p *pool.ConnPool, mt *meta.MetaPkt, limiter *rate.Limiter, onOverh
 	}
 	fileConn := fileConns[0]
 
-	metaAddr := &net.UDPAddr{IP: net.ParseIP(p.DestIP), Port: constant.META_PORT}
-	log.Printf("[SendFile] Sending FDT XML (%d bytes + %d LCT header) to %s:%d (meta port) ...",
-		len(fdtXML), len(lctBytes), p.DestIP, mt.BasePort)
+	unifiedPort := mt.BasePort
+	if unifiedPort <= 0 {
+		unifiedPort = constant.BASE_FILE_PORT
+	}
+	unifiedAddr := &net.UDPAddr{IP: net.ParseIP(p.DestIP), Port: unifiedPort}
+	log.Printf("[SendFile] Sending FDT XML (%d bytes + %d LCT header) to %s:%d (unified port) ...",
+		len(fdtXML), len(lctBytes), p.DestIP, unifiedPort)
 	// 重发 FDT XML 3 次，防止跨设备多播丢包导致接收端无法创建 Receiver
 	for i := 0; i < 3; i++ {
-		if _, wErr := fileConn.Socket.WriteToUDP(fdtPacket, metaAddr); wErr != nil {
+		if _, wErr := fileConn.Socket.WriteToUDP(fdtPacket, unifiedAddr); wErr != nil {
 			return fmt.Errorf("Failed to send FDT XML: %v", wErr)
 		}
 		if i < 2 {
@@ -343,7 +721,7 @@ func SendFile(p *pool.ConnPool, mt *meta.MetaPkt, limiter *rate.Limiter, onOverh
 		}
 	}
 
-	log.Printf("[SendFile] FDT XML sent (3x for redundancy) to meta port %d", constant.META_PORT)
+	log.Printf("[SendFile] FDT XML sent (3x for redundancy) to unified port %d", unifiedPort)
 	log.Printf("Sender will be started after %d seconds\n", constant.START_SEND_WAIT)
 	time.Sleep(constant.START_SEND_WAIT * time.Second)
 
@@ -351,21 +729,23 @@ func SendFile(p *pool.ConnPool, mt *meta.MetaPkt, limiter *rate.Limiter, onOverh
 	if err != nil {
 		return fmt.Errorf("Failed to init sender: %v", err)
 	}
+	if cipher != nil {
+		s.SetSymbolCipher(cipher)
+	}
 
 	if srv != nil {
 		totalBytes := s.GetTotalBytesToSend()
-		fecType := senderFECTypeName(mt.Oti.FECEncodingID)
-		srv.State().RegisterFile("sender", mt.File.FdtID, mt.File.Name,
-			int64(mt.File.TransferLen), fecType, mt.File.Md5)
-		stateAdapter := srv.State().SenderProgressAdapter(mt.File.FdtID, int64(mt.File.TransferLen), totalBytes)
-		if onProgress != nil {
-			orig := onProgress
-			onProgress = func(sent int64) {
-				orig(sent)
-				stateAdapter(sent)
+		if srv.State() != nil {
+			stateAdapter := srv.State().SenderProgressAdapter(mt.File.FdtID, int64(mt.File.TransferLen), totalBytes)
+			if onProgress != nil {
+				orig := onProgress
+				onProgress = func(sent int64) {
+					orig(sent)
+					stateAdapter(sent)
+				}
+			} else {
+				onProgress = stateAdapter
 			}
-		} else {
-			onProgress = stateAdapter
 		}
 	}
 
@@ -380,7 +760,38 @@ func SendFile(p *pool.ConnPool, mt *meta.MetaPkt, limiter *rate.Limiter, onOverh
 	}
 
 	s.CSVEnabled = csvEnabled
-	return s.Start(context.Background())
+	sendErr := s.Start(context.Background())
+
+	if auditLogger != nil {
+		gc := s.GCStats()
+		sigSt := "none"
+		if sm2Priv != nil {
+			sigSt = "signed"
+		}
+		lastPkt := ""
+		if t := s.LastPacketTime(); !t.IsZero() {
+			lastPkt = t.Format(time.RFC3339Nano)
+		}
+		evType := "send_completed"
+		if sendErr != nil {
+			evType = "send_failed"
+		}
+		_, _ = auditLogger.Log(audit.AuditEntry{
+			Role:           "sender",
+			EventType:      evType,
+			FdtID:          mt.File.FdtID,
+			TOI:            uint32(mt.File.FdtID),
+			FileName:       mt.File.Name,
+			FileSize:       mt.File.TransferLen,
+			SM3:            mt.File.SM3,
+			Encrypted:      mt.File.Encrypted,
+			SigVerified:    sigSt,
+			Priority:       mt.File.Priority,
+			LastPacketTime: lastPkt,
+			Detail:         fmt.Sprintf("fec=%s ratio=%.4f throughput=%.2fMbps goodput=%.2fMbps gc=%d maxPause=%dns", senderFECTypeName(mt.Oti.FECEncodingID), redundancyRatio, gc.Throughput, gc.Goodput, gc.NumGC, gc.MaxPauseNs),
+		})
+	}
+	return sendErr
 }
 
 // fecTypeToOti converts a FEC type string to an OTI instance.
@@ -388,8 +799,6 @@ func fecTypeToOti(fecType string) oti.Oti {
 	switch fecType {
 	case "RaptorQ":
 		return oti.NewRaptorQ(1024) // SymbolSize = 1KB
-	case "ReedSolomon":
-		return oti.NewReedSolomon(12, 4)
 	default:
 		return oti.NewNoCode(1024) // SymbolSize = 1KB
 	}
@@ -402,8 +811,6 @@ func senderFECTypeName(id uint8) string {
 		return "NoCode"
 	case 1:
 		return "RaptorQ"
-	case 2:
-		return "ReedSolomon"
 	default:
 		return "Unknown"
 	}
@@ -413,12 +820,13 @@ func senderFECTypeName(id uint8) string {
 func runCLISender(destIP, filePath, fecType string, fid uint8,
 	maxPacketSize, baseFilePort, numPorts int,
 	sendFileDir string, sendRedundancyRatio float64,
-	rateLimitMbps, percentage, startSendWait int, csvEnabled bool) {
+	rateLimitMbps, percentage, startSendWait int, csvEnabled bool,
+	encrypt bool, sm4KeyHex string, sm2Sign bool, sm2PrivHex string, priority string, auditLogPath string, gcStats bool) {
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.Printf("[CLI] ===== Sender CLI Mode =====")
-	log.Printf("[CLI] Target: %s, File: %s, FEC: %s, Ratio: %.2f, Rate: %d Mbps",
-		destIP, filePath, fecType, sendRedundancyRatio, rateLimitMbps)
+	log.Printf("[CLI] Target: %s, File: %s, FEC: %s, Ratio: %.2f, Rate: %d Mbps, Encrypt: %v, Priority: %s",
+		destIP, filePath, fecType, sendRedundancyRatio, rateLimitMbps, encrypt, normalizePriority(priority))
 
 	// Validate required parameters
 	if destIP == "" {
@@ -428,7 +836,7 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 		log.Fatal("[CLI] --file is required")
 	}
 
-	// Check file exists
+	// Check file exists and compute SM3 digest
 	fileInfo, err := os.Stat(filePath)
 	if err != nil {
 		log.Fatalf("[CLI] Cannot access file %s: %v", filePath, err)
@@ -436,22 +844,57 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 	fileSizeMB := float64(fileInfo.Size()) / (1024 * 1024)
 	log.Printf("[CLI] File: %s, Size: %d bytes (%.2f MB)", filepath.Base(filePath), fileInfo.Size(), fileSizeMB)
 
-	// Build OTI from FEC type
-	// SymbolSize = 1024 for RaptorQ/NoCode, MAX_PACKET_SIZE for ReedSolomon
-	var o oti.Oti
-	switch fecType {
-	case "RaptorQ":
-		o = oti.NewRaptorQ(1024) // SymbolSize = 1KB
-	case "ReedSolomon":
-		o = oti.NewReedSolomon(12, 4)
-	default:
-		o = oti.NewNoCode(1024) // SymbolSize = 1KB
+	sm3Hex, sm3Err := flutecrypto.SM3File(filePath)
+	if sm3Err != nil {
+		log.Fatalf("[CLI] Failed to compute SM3: %v", sm3Err)
 	}
+	log.Printf("[CLI] SM3 digest: %s", sm3Hex)
+
+	var cipher *flutecrypto.SymbolCipher
+	if encrypt {
+		if strings.TrimSpace(sm4KeyHex) == "" {
+			log.Fatal("[CLI] --sm4-key is required when --encrypt is true")
+		}
+		cipher, err = flutecrypto.NewSymbolCipherHex(sm4KeyHex)
+		if err != nil {
+			log.Fatalf("[CLI] Invalid --sm4-key: %v", err)
+		}
+	}
+
+	var sm2Priv *sm2.PrivateKey
+	var sm2PubHex string
+	if sm2Sign || sm2PrivHex != "" {
+		if sm2PrivHex != "" {
+			sm2Priv, err = flutecrypto.ParseSM2PrivateKeyHex(sm2PrivHex)
+			if err != nil {
+				log.Fatalf("[CLI] Invalid --sm2-priv: %v", err)
+			}
+		} else {
+			sm2Priv, err = flutecrypto.GenerateSM2KeyPair()
+			if err != nil {
+				log.Fatalf("[CLI] Failed to generate SM2 keypair: %v", err)
+			}
+		}
+		sm2PubHex, _ = flutecrypto.MarshalSM2PublicKeyHex(&sm2Priv.PublicKey)
+		log.Printf("[CLI] SM2 Signer Public Key: %s", sm2PubHex)
+	}
+
+	var auditLogger *audit.Logger
+	if auditLogPath != "" {
+		auditLogger, err = audit.NewLogger(auditLogPath)
+		if err != nil {
+			log.Printf("[CLI] warning: cannot open audit log %s: %v", auditLogPath, err)
+		} else {
+			defer auditLogger.Close()
+		}
+	}
+
+	// Build OTI from FEC type
+	o := fecTypeToOti(fecType)
 	log.Printf("[CLI] OTI: FEC=%d, Symbol=%d (payload), Chunk=%d (symbols)",
 		o.FECEncodingID, o.SymbolSize, o.MaximumChunkSize)
 
-	// Init connection pool (sender mode) - 统一端口，不再使用 meta port
-	// 如果目标是多播地址，使用多播模式初始化（设置 TTL 和出口接口）
+	// Init connection pool (sender mode) - 统一端口 3400
 	if net.ParseIP(destIP).IsMulticast() {
 		pool.InitConnPoolWithMulticast(destIP, constant.POOL_SEND, destIP)
 	} else {
@@ -465,8 +908,7 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 		p.CloseAllConns()
 	}()
 
-	// Create file connections - 统一端口，所有数据通过 file port 发送
-	// fid from CLI --fdt-id flag
+	// Create file connections - 统一端口，所有数据与 FDT 通过 baseFilePort 发送
 	conns, connErrs := p.CreateFileConn(fid, uint8(numPorts), baseFilePort)
 	for _, cerr := range connErrs {
 		if cerr != nil {
@@ -478,9 +920,8 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 	}
 	defer p.CloseFileConn(fid)
 
-	// 构建 FDT XML 并通过统一端口发送
+	// 构建 FDT XML 并通过统一端口发送 (TOI=0)
 	fdt := meta.NewFDTInstance(uint32(fid), 1, uint32(time.Now().Add(24*time.Hour).Unix()))
-	// 设置会话级 FEC-OTI (RFC 5052)，接收端依赖这些参数解码
 	fdt.FECOTIFECEncodingID = o.FECEncodingID
 	fdt.FECOTIMaxSourceBlockLength = o.MaximumChunkSize
 	fdt.FECOTIEncodingSymbolLength = o.SymbolSize
@@ -491,10 +932,18 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 		ContentLength:   uint64(fileInfo.Size()),
 		ContentType:     "application/octet-stream",
 		ContentEncoding: "identity",
-		ContentMD5:      "", // 可选：计算 MD5
+		ContentSM3:      sm3Hex,
+		Encrypted:       encrypt,
+		Priority:        normalizePriority(priority),
 		FileETag:        fmt.Sprintf("%d-%d", fid, time.Now().UnixNano()),
 	}
 	fdt.AddFile(fdtFile)
+
+	if sm2Priv != nil {
+		if err := signFDTWithSM2(fdt, sm2Priv, sm2PubHex); err != nil {
+			log.Fatalf("[CLI] Failed to SM2 sign FDT: %v", err)
+		}
+	}
 
 	fdtXML, fdtErr := fdt.SerializeFDT()
 	if fdtErr != nil {
@@ -519,12 +968,12 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 		log.Fatal("[CLI] No file connection available")
 	}
 	fileConn := fileConns[0]
-	metaAddr := &net.UDPAddr{IP: net.ParseIP(destIP), Port: constant.META_PORT}
-	log.Printf("[CLI] Sending FDT XML (%d bytes + %d LCT header) to %s:%d (meta port) ...",
-		len(fdtXML), len(lctBytes), destIP, constant.META_PORT)
+	unifiedAddr := &net.UDPAddr{IP: net.ParseIP(destIP), Port: baseFilePort}
+	log.Printf("[CLI] Sending FDT XML (%d bytes + %d LCT header) to %s:%d (unified port) ...",
+		len(fdtXML), len(lctBytes), destIP, baseFilePort)
 	// 重发 FDT XML 3 次，防止跨设备多播丢包导致接收端无法创建 Receiver
 	for i := 0; i < 3; i++ {
-		if _, wErr := fileConn.Socket.WriteToUDP(fdtPacket, metaAddr); wErr != nil {
+		if _, wErr := fileConn.Socket.WriteToUDP(fdtPacket, unifiedAddr); wErr != nil {
 			log.Fatalf("[CLI] Failed to send FDT XML: %v", wErr)
 		}
 		if i < 2 {
@@ -544,9 +993,7 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 		FileSize:        uint64(fileInfo.Size()),
 		ChunkSize:       chunkSize,
 		SymbolSize:      o.SymbolSize,
-		DataShards:      uint16(o.DataShards),
-		ParityShards:    uint16(o.ParityShards),
-		RedundancyRatio: sendRedundancyRatio, // From CLI flag, not constant!
+		RedundancyRatio: sendRedundancyRatio,
 		MaxPacketSize:   uint16(maxPacketSize),
 	}
 	log.Printf("[CLI] Encoder config: ratio=%.2f, chunk=%d (symbols), symbol=%d",
@@ -555,13 +1002,15 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 	// Create rate limiter
 	limiter, _ := sender.CreateRateLimiter(float64(rateLimitMbps), maxPacketSize)
 
-	// Create sender via NewSender (bypasses InitSender's constant-based config)
-	// TOI 默认使用 FdtID,TSI 使用 0
+	// Create sender via NewSender
 	toi := uint32(fid)
 	tsi := uint32(0)
 	s, sErr := sender.NewSender(filePath, config, fid, toi, tsi, 1, limiter, runtime.NumCPU())
 	if sErr != nil {
 		log.Fatalf("[CLI] Failed to create sender: %v", sErr)
+	}
+	if cipher != nil {
+		s.SetSymbolCipher(cipher)
 	}
 
 	// 设置发送百分比（用于丢包恢复测试）
@@ -575,7 +1024,6 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 	fileSize := int64(fileInfo.Size())
 	var lastPct int64 = -1
 	s.SetProgressCallback(func(sent int64) {
-		// 将 wire 字节转换为 payload 字节，使进度与接收端可比
 		var payloadBytes int64
 		if sent >= totalToSend {
 			payloadBytes = fileSize
@@ -590,7 +1038,9 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 		pct := payloadBytes * 100 / fileSize
 		if pct != lastPct {
 			lastPct = pct
-			log.Printf("[CLI] Sending: %d%% (%d/%d bytes)", pct, payloadBytes, fileSize)
+			if pct%10 == 0 || pct == 100 {
+				log.Printf("[CLI] Sending: %d%% (%d/%d bytes)", pct, payloadBytes, fileSize)
+			}
 		}
 	})
 
@@ -602,8 +1052,40 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 		log.Fatalf("[CLI] Send error: %v", err)
 	}
 	duration := time.Since(sendStart)
-	// 使用 payload 字节计算速率，与接收端保持一致
 	mbps := (float64(fileSize) * 8.0 / duration.Seconds()) / 1e6
 	log.Printf("[CLI] ===== SEND COMPLETE =====")
 	log.Printf("[CLI] Duration: %v, Throughput (payload): %.2f Mbps", duration, mbps)
+
+	gc := s.GCStats()
+	poolSt := s.PoolStats()
+	schedSt := s.SchedulerStats()
+	if gcStats {
+		log.Printf("[CLI-GC] Sender GC: NumGC=%d, PauseTotalNs=%d (%.3fms), MaxPauseNs=%d (%.3fms), HeapAlloc=%.2fMB, TotalAlloc=%.2fMB, Sys=%.2fMB",
+			gc.NumGC, gc.PauseTotalNs, float64(gc.PauseTotalNs)/1e6, gc.MaxPauseNs, float64(gc.MaxPauseNs)/1e6,
+			float64(gc.HeapAlloc)/(1024*1024), float64(gc.TotalAlloc)/(1024*1024), float64(gc.Sys)/(1024*1024))
+		log.Printf("[CLI-RingBuf] Sender RingBuffer: Cap=%d, BufSize=%d, Hits=%d, Misses=%d, Puts=%d, Drops=%d",
+			poolSt.Capacity, poolSt.BufSize, poolSt.Hits, poolSt.Misses, poolSt.Puts, poolSt.Drops)
+		log.Printf("[CLI-agilePool] Sender DynamicPool: Submitted=%d, Completed=%d, Rejected=%d, WorkerCreated=%d, RunningWorkers=%d, ScalerTarget=%d",
+			schedSt.Submitted, schedSt.Completed, schedSt.Rejected, schedSt.WorkerCreateCount, schedSt.RunningWorkers, schedSt.ScalerTarget)
+	}
+
+	if auditLogger != nil {
+		sigSt := "none"
+		if sm2Priv != nil {
+			sigSt = "signed"
+		}
+		_, _ = auditLogger.Log(audit.AuditEntry{
+			Role:        "sender",
+			EventType:   "send_completed",
+			FdtID:       fid,
+			TOI:         toi,
+			FileName:    filepath.Base(filePath),
+			FileSize:    uint64(fileInfo.Size()),
+			SM3:         sm3Hex,
+			Encrypted:   encrypt,
+			SigVerified: sigSt,
+			Priority:    normalizePriority(priority),
+			Detail:      fmt.Sprintf("fec=%s ratio=%.4f duration=%s goodput=%.2fMbps gc=%d maxPause=%dns", fecType, sendRedundancyRatio, duration, mbps, gc.NumGC, gc.MaxPauseNs),
+		})
+	}
 }

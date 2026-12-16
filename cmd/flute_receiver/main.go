@@ -3,9 +3,12 @@ package main
 import (
 	"FluteGo/constant"
 	"FluteGo/pkg/apiserver"
+	"FluteGo/pkg/audit"
 	"FluteGo/pkg/config"
+	"FluteGo/pkg/meta"
 	"FluteGo/pkg/pool"
 	"FluteGo/pkg/receiver"
+	"FluteGo/pkg/redundancy"
 	"FluteGo/pkg/system"
 	"FluteGo/pkg/utils"
 	"FluteGo/pkg/web"
@@ -13,11 +16,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -52,21 +57,63 @@ func defaultDownloadsDir() string {
 	return "."
 }
 
-func runCLIReceiver(destIP, saveDir string, csvEnabled bool) {
+func runCLIReceiver(destIP, saveDir string, csvEnabled bool, sm4KeyHex, sm2PubHex, sm2VerifyMode, auditLogPath string, gcStats bool) {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.Printf("[CLI] ===== Receiver CLI Mode =====")
-	log.Printf("[CLI] Dest IP: %s, Save Dir: %s, CSV: %v", destIP, saveDir, csvEnabled)
+	log.Printf("[CLI] Dest IP: %s, Save Dir: %s, CSV: %v, SM4: %v, SM2Mode: %s",
+		destIP, saveDir, csvEnabled, sm4KeyHex != "", sm2VerifyMode)
 
 	// 创建保存目录
 	if err := os.MkdirAll(saveDir, 0755); err != nil {
 		log.Fatalf("[CLI] Failed to create save dir: %v", err)
 	}
+	if saveDir != "" && saveDir[len(saveDir)-1] != '/' {
+		saveDir += "/"
+	}
+
+	mcastIP := ""
+	if ip := net.ParseIP(destIP); ip != nil && ip.IsMulticast() {
+		mcastIP = destIP
+	}
 
 	// 初始化接收系统
 	log.Println("[CLI] Initializing receiver system...")
-	sys, err := system.InitReceiverSystemWithMulticast(10, "0.0.0.0", saveDir, csvEnabled, destIP)
+	sys, err := system.InitReceiverSystemWithMulticast(10, "0.0.0.0", saveDir, true, mcastIP)
 	if err != nil {
 		log.Fatalf("[CLI] Failed to initialize system: %v", err)
+	}
+	if csvEnabled {
+		receiver.CsvEnabled = true
+	}
+
+	if sm4KeyHex != "" || sm2PubHex != "" || sm2VerifyMode != "" {
+		if secErr := sys.ConfigureSecurity(sm4KeyHex != "", sm4KeyHex, sm2PubHex, sm2VerifyMode); secErr != nil {
+			log.Fatalf("[CLI] Failed to configure security: %v", secErr)
+		}
+	}
+
+	if auditLogPath != "" {
+		al, alErr := audit.NewLogger(auditLogPath)
+		if alErr != nil {
+			log.Printf("[CLI] warning: cannot open audit log %s: %v", auditLogPath, alErr)
+		} else {
+			sys.SetAuditLogger(al)
+		}
+	}
+
+	sys.OnFileCompleted = func(diag system.FileDiagnostics) {
+		log.Printf("[CLI-DIAG] FdtID=%d File=%s Status=%s Chunks=%d/%d Recovered=%d SM3Verified=%v SigVerified=%s Encrypted=%v Throughput=%.2fMbps",
+			diag.FdtID, diag.FileName, diag.Status, diag.ChunksDone, diag.ChunksTotal, diag.ChunksRecovered,
+			diag.SM3Verified, diag.SigVerified, diag.Encrypted, diag.Stats.ThroughputMbps)
+		if gcStats {
+			log.Printf("[CLI-GC] Receiver GC: NumGC=%d, PauseTotalNs=%d (%.3fms), MaxPauseNs=%d (%.3fms), HeapAlloc=%.2fMB, TotalAlloc=%.2fMB, Sys=%.2fMB",
+				diag.Stats.GCCount, diag.Stats.PauseTotalNs, float64(diag.Stats.PauseTotalNs)/1e6,
+				diag.Stats.MaxPauseNs, float64(diag.Stats.MaxPauseNs)/1e6,
+				float64(diag.Stats.MemPeakHeap)/(1024*1024), float64(diag.Stats.MemTotalAlloc)/(1024*1024), float64(diag.Stats.MemSys)/(1024*1024))
+			ps := receiver.PacketPool.Stats()
+			log.Printf("[CLI-RingBuf] Receiver PacketPool: Cap=%d, BufSize=%d, Hits=%d, Misses=%d, Puts=%d, Drops=%d",
+				ps.Capacity, ps.BufSize, ps.Hits, ps.Misses, ps.Puts, ps.Drops)
+		}
 	}
 
 	// 处理信号
@@ -77,9 +124,9 @@ func runCLIReceiver(destIP, saveDir string, csvEnabled bool) {
 	sys.StartErrorProgram()
 	log.Println("[CLI] Error handling subsystem started.")
 
-	// 启动元数据接收（现在接收 FDT XML）
+	// 启动元数据接收（统一端口 3400）
 	sys.StartMetaProgram()
-	log.Println("[CLI] FDT receiver subsystem started.")
+	log.Println("[CLI] FDT receiver subsystem started (unified port 3400).")
 
 	// 启动文件接收工作器
 	sys.StartFileProgram()
@@ -105,7 +152,6 @@ func runCLIReceiver(destIP, saveDir string, csvEnabled bool) {
 					completedFiles++
 					log.Printf("[CLI] ✅ File %d transfer COMPLETED. Total: %d bytes. Completed: %d",
 						report.FdtID, report.TotalBytes, completedFiles)
-					// 不自动退出，持续接收后续文件，由用户 Ctrl+C 退出
 
 				case 2: // Error
 					log.Printf("[CLI] ❌ File %d transfer ERROR.", report.FdtID)
@@ -117,7 +163,7 @@ func runCLIReceiver(destIP, saveDir string, csvEnabled bool) {
 	// 等待信号
 	<-ctx.Done()
 	log.Println("[CLI] Shutdown signal received. Cleaning up...")
-	time.Sleep(1 * time.Second)
+	sys.Shutdown()
 	log.Println("[CLI] System shutdown complete.")
 }
 
@@ -129,6 +175,12 @@ func main() {
 	saveDirFlag := flag.String("save-dir", "/tmp/receiver_test/", "Directory to save received files")
 	csvFlag := flag.Bool("csv", false, "Save transfer results to CSV file")
 	mcastIfaceFlag := flag.String("mcast-iface", "", "Multicast incoming interface IP (e.g. 192.168.0.10, required for cross-device multicast)")
+	sm4KeyFlag := flag.String("sm4-key", "", "SM4 128-bit key in 32-char hex for decrypting encrypted symbols")
+	sm2PubFlag := flag.String("sm2-pub", "", "SM2 public key in hex for FDT signature verification")
+	sm2VerifyFlag := flag.String("sm2-verify", "optional", "SM2 verification mode: off, optional, strict")
+	auditLogFlag := flag.String("audit-log", "logs/receiver_audit.jsonl", "Path to hash-chained receiver audit log")
+	noBrowserFlag := flag.Bool("no-browser", false, "Do not auto-open browser in server mode")
+	gcStatsFlag := flag.Bool("gc-stats", false, "Print detailed GC, memory, and RingBuffer stats")
 	flag.Parse()
 
 	// 设置多播接口（跨设备多播必须指定，否则可能加入错误的接口导致收不到包）
@@ -138,7 +190,7 @@ func main() {
 	}
 
 	if *cliMode {
-		runCLIReceiver(*destIPFlag, *saveDirFlag, *csvFlag)
+		runCLIReceiver(*destIPFlag, *saveDirFlag, *csvFlag, strings.TrimSpace(*sm4KeyFlag), strings.TrimSpace(*sm2PubFlag), *sm2VerifyFlag, *auditLogFlag, *gcStatsFlag)
 		return
 	}
 
@@ -184,16 +236,59 @@ func main() {
 		log.Fatalf("Failed to initialize system: %v", err)
 	}
 
+	if *sm4KeyFlag != "" || *sm2PubFlag != "" || *sm2VerifyFlag != "" {
+		if secErr := sys.ConfigureSecurity(*sm4KeyFlag != "", strings.TrimSpace(*sm4KeyFlag), strings.TrimSpace(*sm2PubFlag), *sm2VerifyFlag); secErr != nil {
+			log.Fatalf("Failed to configure security: %v", secErr)
+		}
+	}
+
+	if *auditLogFlag != "" {
+		if al, alErr := audit.NewLogger(*auditLogFlag); alErr != nil {
+			log.Printf("[audit] warning: cannot open receiver audit log %s: %v", *auditLogFlag, alErr)
+		} else {
+			sys.SetAuditLogger(al)
+		}
+	}
+
 	// Handle OS signals for graceful shutdown.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// API server — set up before starting subsystems so OnMetaReceived is wired.
+	// API server — set up before starting subsystems so OnMetaReceivedEx is wired.
 	srv := apiserver.New(cfg.Server.Port, "receiver").
 		WithDestIP(multicastIP).
 		WithFilePort(cfg.Network.BaseFilePort)
-	sys.OnMetaReceived = func(fdtID uint8, name string, size int64, fec, md5 string) {
-		srv.State().RegisterFile("receiver", fdtID, name, size, fec, md5)
+	sys.OnMetaReceivedEx = func(pkt *meta.MetaPkt, fec string) {
+		srv.State().RegisterFileEx(apiserver.TransferRecord{
+			FdtID:       pkt.File.FdtID,
+			Role:        "receiver",
+			FileName:    pkt.File.Name,
+			FileSize:    int64(pkt.File.TransferLen),
+			FECType:     fec,
+			MD5:         pkt.File.Md5,
+			SM3:         pkt.File.SM3,
+			Status:      "pending",
+			Priority:    pkt.File.Priority,
+			Encrypted:   pkt.File.Encrypted,
+			SigVerified: pkt.File.SigVerified,
+		})
+	}
+	sys.OnFileCompleted = func(diag system.FileDiagnostics) {
+		srv.State().UpdateRecord(diag.FdtID, func(r *apiserver.TransferRecord) {
+			if diag.ActualSM3 != "" {
+				r.SM3 = diag.ActualSM3
+			}
+			r.SigVerified = diag.SigVerified
+			r.ChunksDone = diag.ChunksDone
+			r.ChunksTotal = diag.ChunksTotal
+			r.ChunksRecovered = diag.ChunksRecovered
+			r.LastPacketTime = diag.LastPacketTime
+			if diag.Status != "completed" {
+				r.Status = "failed"
+			} else {
+				r.Status = "completed"
+			}
+		})
 	}
 	srv.WithStaticContent(web.HTML)
 	srv.SetBrowseDirFunc(func() (string, error) {
@@ -203,11 +298,162 @@ func main() {
 			zenity.Filename(saveFileDir),
 		)
 	})
+	srv.SetDiagnosticsFunc(func(fdtID *uint8) (apiserver.DiagnosticsResponse, error) {
+		diags := sys.GetDiagnostics(fdtID)
+		out := make([]apiserver.TransferDiagnostics, 0, len(diags))
+		for _, d := range diags {
+			chunks := make([]apiserver.ChunkDiagnostic, 0, len(d.Chunks))
+			for _, c := range d.Chunks {
+				st := "pending"
+				if c.Recovered {
+					st = "recovered"
+				} else if c.Decoded {
+					st = "decoded"
+				} else if c.ReceivedSymbols > 0 {
+					st = "receiving"
+				}
+				var repairUsed uint32
+				if c.ReceivedSymbols > int(c.ExpectedSymbols) {
+					repairUsed = uint32(c.ReceivedSymbols - int(c.ExpectedSymbols))
+				}
+				chunks = append(chunks, apiserver.ChunkDiagnostic{
+					ChunkIndex:      c.ChunkIdx,
+					SymbolsReceived: uint32(c.ReceivedSymbols),
+					SymbolsNeeded:   uint32(c.ExpectedSymbols),
+					RepairUsed:      repairUsed,
+					Status:          st,
+				})
+			}
+			sm3Val := d.ActualSM3
+			if sm3Val == "" {
+				sm3Val = d.ExpectedSM3
+			}
+			out = append(out, apiserver.TransferDiagnostics{
+				FdtID:           d.FdtID,
+				FileName:        d.FileName,
+				Status:          d.Status,
+				ChunksDone:      d.ChunksDone,
+				ChunksTotal:     d.ChunksTotal,
+				ChunksRecovered: d.ChunksRecovered,
+				LastPacketTime:  d.LastPacketTime,
+				SigVerified:     d.SigVerified,
+				SM3:             sm3Val,
+				Encrypted:       d.Encrypted,
+				Chunks:          chunks,
+			})
+		}
+		return apiserver.DiagnosticsResponse{Transfers: out}, nil
+	})
+	srv.SetAuditLogsFunc(func() (apiserver.AuditLogsResponse, error) {
+		entries, err := audit.ReadEntries(*auditLogFlag, 200)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return apiserver.AuditLogsResponse{ChainValid: true, TamperedIndex: -1}, nil
+			}
+			return apiserver.AuditLogsResponse{}, err
+		}
+		vRes, vErr := audit.VerifyLog(*auditLogFlag)
+		chainValid := vErr == nil && (vRes == nil || vRes.Valid)
+		tamperedIdx := -1
+		if vRes != nil && !vRes.Valid && len(vRes.Errors) > 0 {
+			tamperedIdx = vRes.Errors[0].Line - 1
+		}
+		apiEntries := make([]apiserver.AuditEntry, 0, len(entries))
+		for i, e := range entries {
+			apiEntries = append(apiEntries, apiserver.AuditEntry{
+				Index:     i + 1,
+				Timestamp: e.Timestamp,
+				Event:     e.EventType,
+				FdtID:     e.FdtID,
+				FileName:  e.FileName,
+				Detail:    e.Detail,
+				PrevHash:  e.PrevHash,
+				Hash:      e.EntryHash,
+			})
+		}
+		return apiserver.AuditLogsResponse{
+			ChainValid:    chainValid,
+			TotalEntries:  len(apiEntries),
+			TamperedIndex: tamperedIdx,
+			Entries:       apiEntries,
+		}, nil
+	})
+	srv.SetSecurityConfigFunc(
+		func() (apiserver.SecurityConfig, error) {
+			en, mask, set, mode, pub := sys.GetSecurityStatus()
+			return apiserver.SecurityConfig{
+				SM4Enabled:    en,
+				SM4KeyMask:    mask,
+				SM4KeySet:     set,
+				SM2VerifyMode: mode,
+				SM2PublicKey:  pub,
+			}, nil
+		},
+		func(upd apiserver.SecurityConfigUpdate) (apiserver.SecurityConfig, error) {
+			en, _, _, mode, pub := sys.GetSecurityStatus()
+			keyHex := ""
+			if upd.SM4Enabled != nil {
+				en = *upd.SM4Enabled
+			}
+			if upd.SM4KeyHex != nil {
+				keyHex = strings.TrimSpace(*upd.SM4KeyHex)
+			}
+			if upd.SM2VerifyMode != nil {
+				mode = *upd.SM2VerifyMode
+			}
+			if err := sys.ConfigureSecurity(en, keyHex, pub, mode); err != nil {
+				return apiserver.SecurityConfig{}, err
+			}
+			en2, mask2, set2, mode2, pub2 := sys.GetSecurityStatus()
+			return apiserver.SecurityConfig{
+				SM4Enabled:    en2,
+				SM4KeyMask:    mask2,
+				SM4KeySet:     set2,
+				SM2VerifyMode: mode2,
+				SM2PublicKey:  pub2,
+			}, nil
+		},
+	)
+	srv.SetRedundancyCalcFunc(func(req apiserver.RedundancyCalcRequest) (apiserver.RedundancyCalcResponse, error) {
+		symSz := req.SymbolSize
+		if symSz <= 0 {
+			symSz = 1024
+		}
+		chunkSyms := req.ChunkSymbols
+		if chunkSyms <= 0 {
+			chunkSyms = constant.DefaultChunkSize
+		}
+		res, err := redundancy.CalculateOptimalRedundancy(redundancy.CalcRequest{
+			FileSize:         uint64(req.FileSize),
+			SymbolSize:       uint32(symSz),
+			ChunkSymbols:     uint32(chunkSyms),
+			LossRate:         req.LossRate,
+			TargetFailProb:   req.TargetFailProb,
+			ActualTotalRatio: req.ActualRatio,
+		})
+		if err != nil {
+			return apiserver.RedundancyCalcResponse{}, err
+		}
+		return apiserver.RedundancyCalcResponse{
+			RecommendedRatio: res.MinTotalRatio,
+			RecommendedPct:   res.MinRedundancyRatio * 100,
+			SourceSymbols:    int(res.SourceSymbolsPerBlock),
+			MinSymbols:       int(res.TotalSymbolsPerBlock),
+			RepairSymbols:    int(res.TotalSymbolsPerBlock) - int(res.SourceSymbolsPerBlock),
+			AchievedFailProb: res.FileFailProb,
+			ActualRatio:      res.ActualTotalRatio,
+			WasteRatio:       res.BandwidthWasteRatio,
+			WastePct:         res.BandwidthWastePercent,
+			UnderProvisioned: res.RedundancyInsufficient,
+		}, nil
+	})
 
 	if cfg.Server.Enabled {
 		go srv.Start(ctx) //nolint:errcheck
 		time.Sleep(300 * time.Millisecond)
-		openBrowser(fmt.Sprintf("http://localhost:%d", cfg.Server.Port))
+		if !*noBrowserFlag {
+			openBrowser(fmt.Sprintf("http://localhost:%d", cfg.Server.Port))
+		}
 	}
 
 	// 2. Start Error Handling.
@@ -294,7 +540,6 @@ func main() {
 	// Wait for signal.
 	<-ctx.Done()
 	log.Println("Shutdown signal received. Cleaning up...")
-
-	time.Sleep(1 * time.Second)
+	sys.Shutdown()
 	log.Println("System shutdown complete.")
 }
