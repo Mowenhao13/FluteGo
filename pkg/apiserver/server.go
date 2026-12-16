@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/gorilla/websocket"
@@ -20,6 +22,111 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
+// SendRequest describes parameters for an extended file send request.
+type SendRequest struct {
+	FileName        string
+	Data            io.Reader
+	FECType         string
+	RedundancyRatio float64
+	Priority        string // "high" | "medium" | "low"
+	Encrypt         bool
+	SM4KeyHex       string
+}
+
+// RedundancyCalcRequest is the payload for POST /api/redundancy/calc.
+type RedundancyCalcRequest struct {
+	FileSize       int64   `json:"fileSize"`
+	LossRate       float64 `json:"lossRate"`
+	TargetFailProb float64 `json:"targetFailProb"`
+	SymbolSize     int     `json:"symbolSize"`
+	ChunkSymbols   int     `json:"chunkSymbols"`
+	ActualRatio    float64 `json:"actualRatio"`
+}
+
+// RedundancyCalcResponse is returned by POST /api/redundancy/calc.
+type RedundancyCalcResponse struct {
+	RecommendedRatio float64 `json:"recommendedRatio"`
+	RecommendedPct   float64 `json:"recommendedPct"`
+	SourceSymbols    int     `json:"sourceSymbols"`
+	MinSymbols       int     `json:"minSymbols"`
+	RepairSymbols    int     `json:"repairSymbols"`
+	AchievedFailProb float64 `json:"achievedFailProb"`
+	ActualRatio      float64 `json:"actualRatio"`
+	WasteRatio       float64 `json:"wasteRatio"`
+	WastePct         float64 `json:"wastePct"`
+	WasteBytes       int64   `json:"wasteBytes"`
+	UnderProvisioned bool    `json:"underProvisioned"`
+	Notes            string  `json:"notes,omitempty"`
+}
+
+// AuditEntry represents a single hash-chained audit log record.
+type AuditEntry struct {
+	Index     int    `json:"index"`
+	Timestamp string `json:"timestamp"`
+	Event     string `json:"event"`
+	FdtID     uint8  `json:"fdtId,omitempty"`
+	FileName  string `json:"fileName,omitempty"`
+	Detail    string `json:"detail"`
+	PrevHash  string `json:"prevHash"`
+	Hash      string `json:"hash"`
+}
+
+// AuditLogsResponse is returned by GET /api/audit.
+type AuditLogsResponse struct {
+	ChainValid    bool         `json:"chainValid"`
+	TotalEntries  int          `json:"totalEntries"`
+	TamperedIndex int          `json:"tamperedIndex"`
+	Entries       []AuditEntry `json:"entries"`
+}
+
+// ChunkDiagnostic describes per-chunk reception and FEC recovery details.
+type ChunkDiagnostic struct {
+	ChunkIndex      uint32 `json:"chunkIndex"`
+	SymbolsReceived uint32 `json:"symbolsReceived"`
+	SymbolsNeeded   uint32 `json:"symbolsNeeded"`
+	RepairUsed      uint32 `json:"repairUsed"`
+	Status          string `json:"status"` // "pending"|"receiving"|"decoded"|"recovered"|"failed"
+}
+
+// TransferDiagnostics contains chunk-level diagnostics for one transfer.
+type TransferDiagnostics struct {
+	FdtID           uint8             `json:"fdtId"`
+	FileName        string            `json:"fileName"`
+	Status          string            `json:"status"`
+	ChunksDone      uint32            `json:"chunksDone"`
+	ChunksTotal     uint32            `json:"chunksTotal"`
+	ChunksRecovered uint32            `json:"chunksRecovered"`
+	LastPacketTime  string            `json:"lastPacketTime"`
+	SigVerified     string            `json:"sigVerified"`
+	SM3             string            `json:"sm3"`
+	Encrypted       bool              `json:"encrypted"`
+	Chunks          []ChunkDiagnostic `json:"chunks"`
+}
+
+// DiagnosticsResponse is returned by GET /api/diagnostics.
+type DiagnosticsResponse struct {
+	Transfers []TransferDiagnostics `json:"transfers"`
+}
+
+// SecurityConfig represents masked SM4/SM2 security settings (never exposing private keys).
+type SecurityConfig struct {
+	SM4Enabled     bool   `json:"sm4Enabled"`
+	SM4KeyMask     string `json:"sm4KeyMask"`
+	SM4KeySet      bool   `json:"sm4KeySet"`
+	SM2SignEnabled bool   `json:"sm2SignEnabled"`
+	SM2VerifyMode  string `json:"sm2VerifyMode"` // "off"|"optional"|"strict"
+	SM2KeyID       string `json:"sm2KeyId,omitempty"`
+	SM2PublicKey   string `json:"sm2PublicKey,omitempty"`
+}
+
+// SecurityConfigUpdate is the payload for POST /api/security.
+type SecurityConfigUpdate struct {
+	SM4Enabled     *bool   `json:"sm4Enabled,omitempty"`
+	SM4KeyHex      *string `json:"sm4KeyHex,omitempty"`
+	SM2SignEnabled *bool   `json:"sm2SignEnabled,omitempty"`
+	SM2VerifyMode  *string `json:"sm2VerifyMode,omitempty"`
+}
+
 // Server is the HTTP + WebSocket API server.
 type Server struct {
 	port     int
@@ -29,17 +136,24 @@ type Server struct {
 	state    *StateStore
 	hub      *Hub
 
-	sendFn              func(fileName string, data io.Reader, fecType string, redundancyRatio float64) (uint8, error)
-	setSaveDirFn        func(dir string) error
-	setDestFn           func(ip string) error
-	uploadDir           string
-	staticContent       []byte
-	browseDirFn         func() (string, error)
+	sendFn            func(fileName string, data io.Reader, fecType string, redundancyRatio float64) (uint8, error)
+	sendExFn          func(SendRequest) (uint8, error)
+	setSaveDirFn      func(dir string) error
+	setDestFn         func(ip string) error
+	uploadDir         string
+	staticContent     []byte
+	browseDirFn       func() (string, error)
+	redundancyCalcFn  func(RedundancyCalcRequest) (RedundancyCalcResponse, error)
+	auditLogsFn       func() (AuditLogsResponse, error)
+	diagnosticsFn     func(fdtID *uint8) (DiagnosticsResponse, error)
+	getSecurityCfgFn  func() (SecurityConfig, error)
+	setSecurityCfgFn  func(SecurityConfigUpdate) (SecurityConfig, error)
 
 	mu                  sync.RWMutex
 	recvReady           bool
 	saveDir             string
 	sendRedundancyRatio float64
+	securityCfg         SecurityConfig
 }
 
 // New creates a new Server with the given port and mode ("sender"|"receiver").
@@ -48,9 +162,12 @@ func New(port int, mode string) *Server {
 	return &Server{
 		port:     port,
 		mode:     mode,
-		filePort: 3400, // default; override with WithFilePort
+		filePort: 3400, // default unified port; override with WithFilePort
 		hub:      hub,
 		state:    newStateStore(hub),
+		securityCfg: SecurityConfig{
+			SM2VerifyMode: "optional",
+		},
 	}
 }
 
@@ -69,6 +186,41 @@ func (s *Server) WithFilePort(port int) *Server {
 // SetSendFunc registers the function called by POST /api/send.
 func (s *Server) SetSendFunc(fn func(string, io.Reader, string, float64) (uint8, error)) *Server {
 	s.sendFn = fn
+	return s
+}
+
+// SetSendExFunc registers the extended function called by POST /api/send.
+// If set, /api/send calls it instead of sendFn.
+func (s *Server) SetSendExFunc(fn func(SendRequest) (uint8, error)) *Server {
+	s.sendExFn = fn
+	return s
+}
+
+// SetRedundancyCalcFunc registers a custom redundancy calculator for POST /api/redundancy/calc.
+func (s *Server) SetRedundancyCalcFunc(fn func(RedundancyCalcRequest) (RedundancyCalcResponse, error)) *Server {
+	s.redundancyCalcFn = fn
+	return s
+}
+
+// SetAuditLogsFunc registers the provider for GET /api/audit.
+func (s *Server) SetAuditLogsFunc(fn func() (AuditLogsResponse, error)) *Server {
+	s.auditLogsFn = fn
+	return s
+}
+
+// SetDiagnosticsFunc registers the provider for GET /api/diagnostics.
+func (s *Server) SetDiagnosticsFunc(fn func(fdtID *uint8) (DiagnosticsResponse, error)) *Server {
+	s.diagnosticsFn = fn
+	return s
+}
+
+// SetSecurityConfigFunc registers get/set hooks for GET/POST /api/security.
+func (s *Server) SetSecurityConfigFunc(
+	getFn func() (SecurityConfig, error),
+	setFn func(SecurityConfigUpdate) (SecurityConfig, error),
+) *Server {
+	s.getSecurityCfgFn = getFn
+	s.setSecurityCfgFn = setFn
 	return s
 }
 
@@ -144,25 +296,32 @@ func withCORS(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// Start registers HTTP routes and serves until ctx is cancelled.
-func (s *Server) Start(ctx context.Context) error {
-	go s.hub.Run()
-
+func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	if len(s.staticContent) > 0 {
 		mux.HandleFunc("/", s.handleStatic)
 	}
-	mux.HandleFunc("/api/status",                  withCORS(s.handleStatus))
-	mux.HandleFunc("/api/transfers",               withCORS(s.handleTransfers))
-	mux.HandleFunc("/api/send",                    withCORS(s.handleSend))
-	mux.HandleFunc("/api/receive/set-dir",         withCORS(s.handleSetDir))
-	mux.HandleFunc("/api/sender/set-dest",         withCORS(s.handleSetDest))
-	mux.HandleFunc("/api/receiver/browse-dir",     withCORS(s.handleBrowseDir))
+	mux.HandleFunc("/api/status",              withCORS(s.handleStatus))
+	mux.HandleFunc("/api/transfers",           withCORS(s.handleTransfers))
+	mux.HandleFunc("/api/send",                withCORS(s.handleSend))
+	mux.HandleFunc("/api/receive/set-dir",     withCORS(s.handleSetDir))
+	mux.HandleFunc("/api/sender/set-dest",     withCORS(s.handleSetDest))
+	mux.HandleFunc("/api/receiver/browse-dir", withCORS(s.handleBrowseDir))
+	mux.HandleFunc("/api/redundancy/calc",     withCORS(s.handleRedundancyCalc))
+	mux.HandleFunc("/api/audit",               withCORS(s.handleAudit))
+	mux.HandleFunc("/api/diagnostics",         withCORS(s.handleDiagnostics))
+	mux.HandleFunc("/api/security",            withCORS(s.handleSecurity))
 	mux.HandleFunc("/ws", s.handleWS) // WS does not need CORS header
+	return mux
+}
+
+// Start registers HTTP routes and serves until ctx is cancelled.
+func (s *Server) Start(ctx context.Context) error {
+	go s.hub.Run()
 
 	srv := &http.Server{
 		Addr:    fmt.Sprintf(":%d", s.port),
-		Handler: mux,
+		Handler: s.handler(),
 	}
 
 	go func() {
@@ -214,23 +373,21 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.sendFn == nil {
-		http.Error(w, `{"error":"send not available in this mode"}`, http.StatusMethodNotAllowed)
+	if s.sendExFn == nil && s.sendFn == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		w.Write([]byte(`{"error":"send not available in this mode"}`)) //nolint:errcheck
 		return
 	}
 
 	if err := r.ParseMultipartForm(512 << 20); err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()}) //nolint:errcheck
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	file, header, err := r.FormFile("file")
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]string{"error": "missing file field: " + err.Error()}) //nolint:errcheck
+		writeJSONError(w, http.StatusBadRequest, "missing file field: "+err.Error())
 		return
 	}
 	defer file.Close()
@@ -248,18 +405,45 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	fdtID, err := s.sendFn(header.Filename, file, fecType, redundancyRatio)
+	priority := strings.ToLower(strings.TrimSpace(r.FormValue("priority")))
+	switch priority {
+	case "high", "medium", "low":
+	default:
+		priority = "medium"
+	}
+
+	encVal := strings.TrimSpace(r.FormValue("encrypt"))
+	encrypt := strings.EqualFold(encVal, "true") || encVal == "1" || strings.EqualFold(encVal, "on")
+
+	sm4KeyHex := strings.TrimSpace(r.FormValue("sm4Key"))
+	if sm4KeyHex == "" {
+		sm4KeyHex = strings.TrimSpace(r.FormValue("sm4KeyHex"))
+	}
+
+	var fdtID uint8
+	if s.sendExFn != nil {
+		fdtID, err = s.sendExFn(SendRequest{
+			FileName:        header.Filename,
+			Data:            file,
+			FECType:         fecType,
+			RedundancyRatio: redundancyRatio,
+			Priority:        priority,
+			Encrypt:         encrypt,
+			SM4KeyHex:       sm4KeyHex,
+		})
+	} else {
+		fdtID, err = s.sendFn(header.Filename, file, fecType, redundancyRatio)
+	}
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()}) //nolint:errcheck
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{ //nolint:errcheck
-		"fdtId":    fdtID,
-		"fileName": header.Filename,
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"fdtId":     fdtID,
+		"fileName":  header.Filename,
+		"priority":  priority,
+		"encrypted": encrypt,
 	})
 }
 
@@ -416,4 +600,331 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(payload) //nolint:errcheck
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (s *Server) handleRedundancyCalc(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req RedundancyCalcRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	if req.LossRate < 0 || req.LossRate >= 1 {
+		writeJSONError(w, http.StatusBadRequest, "lossRate must be in [0, 1)")
+		return
+	}
+	if req.FileSize <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "fileSize must be > 0")
+		return
+	}
+	if req.TargetFailProb <= 0 || req.TargetFailProb >= 1 {
+		req.TargetFailProb = 1e-6
+	}
+	if req.SymbolSize <= 0 {
+		req.SymbolSize = 1400
+	}
+	if req.ChunkSymbols <= 0 {
+		req.ChunkSymbols = 1000
+	}
+	if req.ActualRatio <= 0 {
+		s.mu.RLock()
+		ratio := s.sendRedundancyRatio
+		s.mu.RUnlock()
+		if ratio > 0 {
+			req.ActualRatio = ratio
+		} else {
+			req.ActualRatio = 1.15
+		}
+	}
+
+	var resp RedundancyCalcResponse
+	var err error
+	if s.redundancyCalcFn != nil {
+		resp, err = s.redundancyCalcFn(req)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else {
+		resp = defaultRedundancyCalc(req)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// defaultRedundancyCalc provides a self-contained binomial tail solver when
+// no external pkg/redundancy hook is wired.
+func defaultRedundancyCalc(req RedundancyCalcRequest) RedundancyCalcResponse {
+	totalSymbols := int(math.Ceil(float64(req.FileSize) / float64(req.SymbolSize)))
+	if totalSymbols < 1 {
+		totalSymbols = 1
+	}
+	numChunks := (totalSymbols + req.ChunkSymbols - 1) / req.ChunkSymbols
+	if numChunks < 1 {
+		numChunks = 1
+	}
+	k := totalSymbols
+	if k > req.ChunkSymbols {
+		k = req.ChunkSymbols
+	}
+
+	pChunk := req.TargetFailProb / float64(numChunks)
+	if pChunk < 1e-15 {
+		pChunk = 1e-15
+	}
+
+	n := k
+	achievedChunkProb := 0.0
+	if req.LossRate > 0 {
+		// Upper bound: generous margin above k / (1 - lossRate)
+		maxN := int(math.Ceil(float64(k)/(1.0-req.LossRate)*2.0)) + 256
+		if maxN < k+256 {
+			maxN = k + 256
+		}
+		lo, hi := k, maxN
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			if binomFailProb(mid, k, req.LossRate) <= pChunk {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		n = lo
+		achievedChunkProb = binomFailProb(n, k, req.LossRate)
+	}
+
+	achievedFailProb := 1.0 - math.Pow(1.0-achievedChunkProb, float64(numChunks))
+	if achievedFailProb < 0 {
+		achievedFailProb = 0
+	}
+
+	recRatio := float64(n) / float64(k)
+	recRatio = math.Round(recRatio*10000) / 10000
+	recPct := math.Round((recRatio-1.0)*10000) / 100
+
+	wasteRatio := req.ActualRatio - recRatio
+	wastePct := math.Round(wasteRatio*10000) / 100
+	wasteBytes := int64(math.Round(float64(req.FileSize) * wasteRatio))
+
+	return RedundancyCalcResponse{
+		RecommendedRatio: recRatio,
+		RecommendedPct:   recPct,
+		SourceSymbols:    k,
+		MinSymbols:       n,
+		RepairSymbols:    n - k,
+		AchievedFailProb: achievedFailProb,
+		ActualRatio:      req.ActualRatio,
+		WasteRatio:       math.Round(wasteRatio*10000) / 10000,
+		WastePct:         wastePct,
+		WasteBytes:       wasteBytes,
+		UnderProvisioned: req.ActualRatio < recRatio,
+		Notes:            fmt.Sprintf("chunks=%d, k=%d symbols/chunk, symbolSize=%dB", numChunks, k, req.SymbolSize),
+	}
+}
+
+// binomFailProb returns P(X < k) where X ~ Binomial(n, 1-lossRate).
+func binomFailProb(n, k int, lossRate float64) float64 {
+	if k <= 0 {
+		return 0
+	}
+	if n < k {
+		return 1
+	}
+	if lossRate <= 0 {
+		return 0
+	}
+	if lossRate >= 1 {
+		return 1
+	}
+
+	logQ := math.Log(1.0 - lossRate)
+	logP := math.Log(lossRate)
+	lgN1, _ := math.Lgamma(float64(n + 1))
+
+	sum := 0.0
+	for i := k - 1; i >= 0; i-- {
+		lgI1, _ := math.Lgamma(float64(i + 1))
+		lgNI1, _ := math.Lgamma(float64(n - i + 1))
+		logPMF := lgN1 - lgI1 - lgNI1 + float64(i)*logQ + float64(n-i)*logP
+		term := math.Exp(logPMF)
+		sum += term
+		if term < 1e-18 && term < sum*1e-15 {
+			break
+		}
+	}
+	if sum > 1 {
+		return 1
+	}
+	return sum
+}
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.auditLogsFn == nil {
+		writeJSON(w, http.StatusOK, AuditLogsResponse{
+			ChainValid:    true,
+			TotalEntries:  0,
+			TamperedIndex: -1,
+			Entries:       []AuditEntry{},
+		})
+		return
+	}
+	resp, err := s.auditLogsFn()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if resp.Entries == nil {
+		resp.Entries = []AuditEntry{}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var fdtIDPtr *uint8
+	if raw := strings.TrimSpace(r.URL.Query().Get("fdtId")); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 8)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid fdtId: "+err.Error())
+			return
+		}
+		v := uint8(parsed)
+		fdtIDPtr = &v
+	}
+
+	if s.diagnosticsFn != nil {
+		resp, err := s.diagnosticsFn(fdtIDPtr)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if resp.Transfers == nil {
+			resp.Transfers = []TransferDiagnostics{}
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	// Fallback: derive from StateStore snapshot.
+	snap := s.state.Snapshot()
+	transfers := make([]TransferDiagnostics, 0, len(snap))
+	for _, rec := range snap {
+		if fdtIDPtr != nil && rec.FdtID != *fdtIDPtr {
+			continue
+		}
+		transfers = append(transfers, TransferDiagnostics{
+			FdtID:           rec.FdtID,
+			FileName:        rec.FileName,
+			Status:          rec.Status,
+			ChunksDone:      rec.ChunksDone,
+			ChunksTotal:     rec.ChunksTotal,
+			ChunksRecovered: rec.ChunksRecovered,
+			LastPacketTime:  rec.LastPacketTime,
+			SigVerified:     rec.SigVerified,
+			SM3:             rec.SM3,
+			Encrypted:       rec.Encrypted,
+			Chunks:          []ChunkDiagnostic{},
+		})
+	}
+	writeJSON(w, http.StatusOK, DiagnosticsResponse{Transfers: transfers})
+}
+
+func (s *Server) handleSecurity(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if s.getSecurityCfgFn != nil {
+			cfg, err := s.getSecurityCfgFn()
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, cfg)
+			return
+		}
+		s.mu.RLock()
+		cfg := s.securityCfg
+		s.mu.RUnlock()
+		writeJSON(w, http.StatusOK, cfg)
+
+	case http.MethodPost:
+		var upd SecurityConfigUpdate
+		if err := json.NewDecoder(r.Body).Decode(&upd); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			return
+		}
+		if upd.SM2VerifyMode != nil {
+			mode := strings.ToLower(strings.TrimSpace(*upd.SM2VerifyMode))
+			switch mode {
+			case "off", "optional", "strict":
+				upd.SM2VerifyMode = &mode
+			default:
+				writeJSONError(w, http.StatusBadRequest, "sm2VerifyMode must be off, optional, or strict")
+				return
+			}
+		}
+		if s.setSecurityCfgFn != nil {
+			cfg, err := s.setSecurityCfgFn(upd)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, cfg)
+			return
+		}
+
+		s.mu.Lock()
+		if upd.SM4Enabled != nil {
+			s.securityCfg.SM4Enabled = *upd.SM4Enabled
+		}
+		if upd.SM4KeyHex != nil {
+			trimmed := strings.TrimSpace(*upd.SM4KeyHex)
+			if trimmed == "" {
+				s.securityCfg.SM4KeyMask = ""
+				s.securityCfg.SM4KeySet = false
+			} else {
+				s.securityCfg.SM4KeyMask = maskHexKey(trimmed)
+				s.securityCfg.SM4KeySet = true
+			}
+		}
+		if upd.SM2SignEnabled != nil {
+			s.securityCfg.SM2SignEnabled = *upd.SM2SignEnabled
+		}
+		if upd.SM2VerifyMode != nil {
+			s.securityCfg.SM2VerifyMode = *upd.SM2VerifyMode
+		}
+		cfg := s.securityCfg
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, cfg)
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func maskHexKey(key string) string {
+	if len(key) <= 4 {
+		return "****"
+	}
+	return "****" + key[len(key)-4:]
 }

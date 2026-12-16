@@ -20,12 +20,10 @@
     /* Hide lucide icons placeholders when library not loaded */
     [data-lucide] { display: none; }
   </style>
-  <!-- Try to load CDN resources, but continue if they fail -->
   <script>
-    // Stub for lucide if it fails to load
+    // Stub for lucide if offline or CDN fails
     window.lucide = window.lucide || { createIcons: function() {} };
 
-    // 设置资源加载超时
     function loadScriptWithTimeout(src, timeout) {
       return new Promise(function(resolve, reject) {
         var script = document.createElement('script');
@@ -49,45 +47,19 @@
       });
     }
 
-    // 在 DOM 加载完成后尝试加载外部资源
     document.addEventListener('DOMContentLoaded', function() {
-      // 3 秒超时加载 Tailwind，失败则继续使用内联 CSS
-      loadScriptWithTimeout('https://cdn.tailwindcss.com', 3000)
-        .then(function() {
-          console.log('Tailwind loaded');
-        })
-        .catch(function() {
-          console.log('Using inline CSS only (offline mode)');
-        });
-
-      // 3 秒超时加载 Lucide 图标
-      loadScriptWithTimeout('https://unpkg.com/lucide@latest/dist/umd/lucide.min.js', 3000)
+      loadScriptWithTimeout('https://unpkg.com/lucide@latest/dist/umd/lucide.min.js', 2000)
         .then(function() {
           if (window.lucide && window.lucide.createIcons) {
             window.lucide.createIcons();
           }
         })
         .catch(function() {
-          console.log('Lucide icons not available (offline mode)');
+          // Offline fallback silently uses stub
         });
     });
   </script>
-  <!-- 预连接但不阻塞 -->
-  <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <!-- 字体使用低优先级异步加载 -->
-  <link rel="preload" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
-        as="style"
-        onload="this.onload=null;this.rel='stylesheet';document.body.classList.add('fonts-loaded');" />
-  <noscript>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  </noscript>
   <style>
-    /* Reset font after Google Fonts loads (if available) */
-    body.fonts-loaded {
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    }
-
     /* ─── Colour tokens ─── */
     :root {
       --bg:          #F9F8F6;
@@ -104,6 +76,8 @@
       --amber-bg:    #FEF3C7;
       --red:         #991B1B;
       --red-bg:      #FEE2E2;
+      --blue:        #1E40AF;
+      --blue-bg:     #EFF6FF;
       --gray:        #4B5563;
       --gray-bg:     #F3F4F6;
 
@@ -113,7 +87,7 @@
     }
 
     /* ─── Page wrapper ─── */
-    .page { max-width: 1440px; margin: 0 auto; padding: 0 28px 80px; }
+    .page { max-width: 1480px; margin: 0 auto; padding: 0 28px 80px; }
 
     /* ─── Top nav bar ─── */
     .topbar {
@@ -131,10 +105,10 @@
     }
 
     .topbar-brand {
-      font-size: 20px !important;
-      font-weight: 600 !important;
+      font-size: 20px;
+      font-weight: 600;
       letter-spacing: -0.6px;
-      color: var(--text-pri) !important;
+      color: var(--text-pri);
     }
 
     /* ─── Mode switcher tabs ─── */
@@ -152,23 +126,20 @@
       gap: 6px;
       padding: 5px 14px;
       border-radius: 6px;
-      font-size: 12.5px !important;
-      font-weight: 500 !important;
-      color: var(--text-sec) !important;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-sec);
       cursor: pointer;
       border: none;
       background: transparent;
       transition: background 0.15s, color 0.15s, box-shadow 0.15s, opacity 0.15s;
       user-select: none;
     }
-    .mode-tab:hover:not(:disabled) { color: var(--text-pri) !important; }
-    .mode-tab:disabled {
-      opacity: 0.5;
-      cursor: not-allowed;
-    }
+    .mode-tab:hover:not(:disabled) { color: var(--text-pri); }
+    .mode-tab:disabled { opacity: 0.5; cursor: not-allowed; }
     .mode-tab.active {
-      background: #FFFFFF !important;
-      color: var(--text-pri) !important;
+      background: #FFFFFF;
+      color: var(--text-pri);
       box-shadow: 0 1px 3px rgba(0,0,0,0.10), 0 1px 1px rgba(0,0,0,0.06);
     }
     .mode-tab .tab-dot {
@@ -184,7 +155,7 @@
     .topbar-right {
       display: flex;
       align-items: center;
-      gap: 16px;
+      gap: 14px;
     }
 
     /* ─── Connection status (topbar) ─── */
@@ -192,9 +163,9 @@
       display: flex;
       align-items: center;
       gap: 6px;
-      font-size: 11.5px !important;
-      font-weight: 500 !important;
-      color: #16A34A !important;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: #16A34A;
     }
     .topbar-status::before {
       content: '';
@@ -204,19 +175,12 @@
       background: #22C55E;
       animation: pulse 1.5s infinite;
     }
-    /* Disconnected state */
-    .topbar-status.disconnected {
-      color: var(--red) !important;
-    }
+    .topbar-status.disconnected { color: var(--red); }
     .topbar-status.disconnected::before {
       background: #EF4444;
       animation: none;
     }
-
-    .topbar-meta {
-      font-size: 11px !important;
-      color: var(--text-mute) !important;
-    }
+    .topbar-meta { font-size: 11px; color: var(--text-mute); }
 
     @keyframes pulse {
       0%, 100% { opacity: 1; }
@@ -224,22 +188,35 @@
     }
 
     /* ─── Mode section ─── */
-    .mode-section { display: none; padding: 36px 0 60px; }
+    .mode-section { display: none; padding: 30px 0 60px; }
     .mode-section.active { display: block; }
 
     /* ─── Section page header ─── */
     .section-header {
       display: flex;
       align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+      flex-wrap: wrap;
+    }
+    .section-header-left {
+      display: flex;
+      align-items: center;
       gap: 10px;
-      margin-bottom: 28px;
+      flex-wrap: wrap;
+    }
+    .section-header-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
       flex-wrap: wrap;
     }
     .section-logo {
-      font-size: 22px !important;
-      font-weight: 600 !important;
+      font-size: 22px;
+      font-weight: 600;
       letter-spacing: -0.5px;
-      color: var(--text-pri) !important;
+      color: var(--text-pri);
     }
 
     /* Mode badge */
@@ -249,23 +226,13 @@
       gap: 6px;
       padding: 3px 10px;
       border-radius: 999px;
-      font-size: 12px !important;
-      font-weight: 500 !important;
+      font-size: 12px;
+      font-weight: 500;
       border: 1px solid var(--border-md);
     }
-    .mode-badge.sender {
-      background: #F0F4FF;
-      border-color: #CBD5E1;
-      color: #334155;
-    }
-    .mode-badge.receiver {
-      background: #F0FDF4;
-      border-color: #BBF7D0;
-      color: #166534;
-    }
-    .mode-badge .dot {
-      width: 6px; height: 6px; border-radius: 50%;
-    }
+    .mode-badge.sender { background: #F0F4FF; border-color: #CBD5E1; color: #334155; }
+    .mode-badge.receiver { background: #F0FDF4; border-color: #BBF7D0; color: #166534; }
+    .mode-badge .dot { width: 6px; height: 6px; border-radius: 50%; }
     .mode-badge.sender .dot { background: #64748B; }
     .mode-badge.receiver .dot { background: #22C55E; animation: pulse 1.5s infinite; }
 
@@ -274,22 +241,116 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-      font-size: 11.5px !important;
-      font-weight: 500 !important;
-      color: var(--text-sec) !important;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-sec);
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 3px 10px;
     }
-    .conn-info .sep {
-      color: var(--border-md);
-      margin: 0 3px;
+    .conn-info .sep { color: var(--border-md); margin: 0 3px; }
+    .conn-info .port { color: var(--text-pri); font-weight: 600; }
+    .unified-port-tag {
+      font-size: 11px;
+      color: var(--text-mute);
+      background: #F4F2EE;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
-    .conn-info .port {
-      color: var(--text-pri) !important;
-      font-weight: 600 !important;
+
+    /* ─── Bars & Controls ─── */
+    .save-dir-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 14px;
+      padding: 10px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font-size: 12px;
+      color: var(--text-sec);
+      flex-wrap: wrap;
+    }
+    .dir-input {
+      flex: 1;
+      min-width: 180px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-md);
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: var(--text-pri);
+      background: var(--bg);
+    }
+    .dir-status { font-size: 11px; }
+    .dir-status.ok  { color: #16A34A; }
+    .dir-status.err { color: var(--red); }
+
+    .controls-bar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding: 10px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font-size: 12px;
+      color: var(--text-sec);
+      flex-wrap: wrap;
+    }
+    .control-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .control-label {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-sec);
+      white-space: nowrap;
+    }
+    .fec-select {
+      font-size: 11.5px;
+      font-family: inherit;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-md);
+      color: var(--text-pri);
+      background: var(--surface);
+      cursor: pointer;
+    }
+
+    /* ─── SM4 Encrypt toggle + key input ─── */
+    .encrypt-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border-md);
+      background: #FAFAF9;
+      cursor: pointer;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-pri);
+      user-select: none;
+    }
+    .encrypt-label input { cursor: pointer; margin: 0; }
+    .key-input {
+      width: 210px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-md);
+      font-size: 11.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: var(--text-pri);
+      background: var(--bg);
     }
 
     /* ─── Two-column panels ─── */
@@ -297,6 +358,9 @@
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 20px;
+    }
+    @media (max-width: 1100px) {
+      .panels { grid-template-columns: 1fr; }
     }
 
     .panel {
@@ -313,19 +377,21 @@
       padding: 13px 18px;
       border-bottom: 1px solid var(--border);
       background: #FAFAF9;
+      gap: 8px;
+      flex-wrap: wrap;
     }
     .panel-title {
-      font-size: 13px !important;
-      font-weight: 600 !important;
-      color: var(--text-pri) !important;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-pri);
       display: flex;
       align-items: center;
       gap: 7px;
     }
     .panel-count {
-      font-size: 11px !important;
-      font-weight: 500 !important;
-      color: var(--text-mute) !important;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-mute);
       background: var(--gray-bg);
       padding: 1px 7px;
       border-radius: 999px;
@@ -337,42 +403,36 @@
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      padding: 3px 10px;
+      padding: 4px 10px;
       border-radius: 6px;
-      font-size: 11.5px !important;
-      font-weight: 500 !important;
-      color: var(--text-sec) !important;
-      background: transparent;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-pri);
+      background: var(--surface);
       border: 1px solid var(--border-md);
       cursor: pointer;
-      transition: background 0.15s, color 0.15s;
+      transition: background 0.15s;
     }
-    .add-files-btn:hover {
-      background: var(--surface);
-      color: var(--text-pri) !important;
-    }
+    .add-files-btn:hover { background: #F4F2EE; }
 
     /* ─── Table ─── */
-    .file-table {
-      width: 100%;
-      border-collapse: collapse;
-    }
+    .file-table { width: 100%; border-collapse: collapse; }
     .file-table th {
-      font-size: 10.5px !important;
-      font-weight: 600 !important;
-      color: var(--text-mute) !important;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-mute);
       text-transform: uppercase;
-      letter-spacing: 0.6px;
-      padding: 9px 16px;
+      letter-spacing: 0.5px;
+      padding: 9px 12px;
       text-align: left;
       background: #FAFAF9;
       border-bottom: 1px solid var(--border);
       white-space: nowrap;
     }
     .file-table td {
-      font-size: 12.5px !important;
-      color: var(--text-pri) !important;
-      padding: 10px 16px;
+      font-size: 12px;
+      color: var(--text-pri);
+      padding: 9px 12px;
       vertical-align: middle;
       border-bottom: 1px solid #F0EEE9;
     }
@@ -381,59 +441,59 @@
 
     /* ─── File name cell ─── */
     .file-name {
-      font-weight: 500 !important;
-      max-width: 160px;
+      font-weight: 500;
+      max-width: 150px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 6px;
     }
     .file-icon { color: var(--text-mute); flex-shrink: 0; }
 
-    /* MD5 */
+    /* Hash */
     .md5 {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-      font-size: 11px !important;
-      font-weight: 500 !important;
-      color: var(--text-sec) !important;
-      letter-spacing: -0.2px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-sec);
+      white-space: nowrap;
     }
 
-    /* ─── FEC badge ─── */
-    .fec-badge {
+    /* ─── Badges ─── */
+    .fec-badge, .prio-badge, .sec-badge, .sig-badge, .rec-badge {
       display: inline-flex;
       align-items: center;
-      font-size: 10px !important;
-      font-weight: 600 !important;
-      padding: 2px 7px;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 6px;
       border-radius: var(--radius-sm);
       white-space: nowrap;
     }
-    .fec-raptorq {
-      background: #EFF6FF;
-      color: #1E40AF;
-      border: 1px solid #BFDBFE;
-    }
-    .fec-nocode {
-      background: var(--gray-bg);
-      color: var(--gray);
-      border: 1px solid var(--border-md);
-    }
-    .fec-rs {
-      background: #FFF7ED;
-      color: #9A3412;
-      border: 1px solid #FDBA74;
-    }
+    .fec-raptorq { background: var(--blue-bg); color: var(--blue); border: 1px solid #BFDBFE; }
+    .fec-nocode  { background: var(--gray-bg); color: var(--gray); border: 1px solid var(--border-md); }
+
+    .prio-high   { background: var(--red-bg);   color: var(--red);   border: 1px solid #FECACA; }
+    .prio-medium { background: var(--blue-bg);  color: var(--blue);  border: 1px solid #BFDBFE; }
+    .prio-low    { background: var(--gray-bg);  color: var(--gray);  border: 1px solid var(--border-md); }
+
+    .sec-enc     { background: var(--amber-bg); color: var(--amber); border: 1px solid #FDE68A; }
+    .sec-plain   { background: var(--gray-bg);  color: var(--text-mute); border: 1px solid var(--border); }
+
+    .sig-verified { background: var(--green-bg); color: var(--green); border: 1px solid #A7F3D0; }
+    .sig-failed   { background: var(--red-bg);   color: var(--red);   border: 1px solid #FECACA; }
+    .sig-none     { background: var(--gray-bg);  color: var(--gray);  border: 1px solid var(--border-md); }
+
+    .rec-badge    { background: #FEF3C7; color: #92400E; border: 1px solid #FCD34D; margin-left: 4px; }
 
     /* ─── Status badge ─── */
     .status-badge {
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      font-size: 11px !important;
-      font-weight: 500 !important;
+      font-size: 11px;
+      font-weight: 500;
       padding: 2px 8px;
       border-radius: 999px;
       white-space: nowrap;
@@ -443,10 +503,7 @@
     .status-failed    { background: var(--red-bg);   color: var(--red); }
     .status-passed    { background: var(--green-bg); color: var(--green); }
     .status-receiving { background: var(--green-bg); color: var(--green); }
-
-    .status-badge .s-dot {
-      width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0;
-    }
+    .status-badge .s-dot { width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0; }
     .status-started   .s-dot { background: var(--green); }
     .status-waiting   .s-dot { background: var(--amber); }
     .status-failed    .s-dot { background: var(--red); }
@@ -454,13 +511,9 @@
     .status-receiving .s-dot { background: var(--green); animation: pulse 1.5s infinite; }
 
     /* ─── Progress bar ─── */
-    .progress-wrap {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-    }
+    .progress-wrap { display: flex; align-items: center; gap: 6px; }
     .progress-bar {
-      width: 60px;
+      width: 52px;
       height: 5px;
       background: #E8E6E1;
       border-radius: 999px;
@@ -471,69 +524,48 @@
       height: 100%;
       border-radius: 999px;
       background: #1A1A1A;
-      transition: width 0.4s ease;
+      transition: width 0.3s ease;
     }
     .progress-fill.failed { background: #EF4444; }
     .progress-pct {
-      font-size: 11px !important;
-      font-weight: 600 !important;
-      color: var(--text-sec) !important;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-sec);
       min-width: 28px;
       font-variant-numeric: tabular-nums;
     }
 
-    /* ─── Speed / Size cells ─── */
+    /* ─── Speed / Size / Chunk cells ─── */
     .speed {
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
-      color: var(--text-sec) !important;
-      font-size: 12px !important;
-      width: 70px;
-      min-width: 70px;
-      max-width: 70px;
+      color: var(--text-sec);
+      font-size: 11.5px;
       display: inline-block;
     }
-    .speed.active { color: #16A34A !important; font-weight: 500 !important; }
-    .speed.idle   { color: var(--text-mute) !important; }
+    .speed.active { color: #16A34A; font-weight: 500; }
+    .speed.idle   { color: var(--text-mute); }
     .size {
       font-variant-numeric: tabular-nums;
-      color: var(--text-sec) !important;
-      font-size: 12px !important;
+      color: var(--text-sec);
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+    .chunk-stat {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      color: var(--text-sec);
       white-space: nowrap;
     }
 
-    /* ─── Scrollable table container ─── */
-    .table-scroll {
-      overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
-    }
-
-    /* ─── Row highlight for failed ─── */
-    tr.row-failed td {
-      background: #FFF8F8 !important;
-    }
-    tr.row-failed:hover td {
-      background: #FFF0F0 !important;
-    }
-
-    /* ─── Empty state ─── */
+    .table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    tr.row-failed td { background: #FFF8F8; }
+    tr.row-failed:hover td { background: #FFF0F0; }
     .empty-state {
       text-align: center;
-      color: var(--text-mute) !important;
-      font-size: 12px !important;
+      color: var(--text-mute);
+      font-size: 12px;
       padding: 24px 0;
-    }
-
-    /* ─── FEC selector ── */
-    .fec-select {
-      font-size: 11.5px !important;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
-      padding: 3px 8px;
-      border-radius: 6px;
-      border: 1px solid var(--border-md);
-      color: var(--text-sec) !important;
-      background: var(--surface);
-      cursor: pointer;
     }
 
     /* ─── Redundancy ratio control ─── */
@@ -544,30 +576,22 @@
       border-radius: 6px;
       overflow: hidden;
       background: var(--surface);
-      transition: border-color 0.15s;
     }
-    .redundancy-group:focus-within { border-color: var(--amber); }
-    .redundancy-group.disabled {
-      opacity: 0.4;
-      pointer-events: none;
-    }
+    .redundancy-group.disabled { opacity: 0.4; pointer-events: none; }
     .redundancy-label {
-      font-size: 10px !important;
-      font-weight: 500 !important;
-      color: var(--text-mute) !important;
-      text-transform: uppercase;
-      letter-spacing: 0.4px;
-      padding: 3px 7px;
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--text-mute);
+      padding: 4px 7px;
       background: #FAFAF9;
       border-right: 1px solid var(--border-md);
-      user-select: none;
       white-space: nowrap;
     }
     .redundancy-input {
-      width: 44px;
-      font-size: 12px !important;
-      font-weight: 500 !important;
-      color: var(--amber) !important;
+      width: 46px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--amber);
       background: transparent;
       border: none;
       outline: none;
@@ -577,76 +601,171 @@
       -moz-appearance: textfield;
     }
     .redundancy-input::-webkit-outer-spin-button,
-    .redundancy-input::-webkit-inner-spin-button {
-      -webkit-appearance: none;
-      margin: 0;
-    }
-    .redundancy-unit {
-      font-size: 10px !important;
-      color: var(--text-mute) !important;
-      padding: 3px 4px 3px 0;
-      user-select: none;
-    }
+    .redundancy-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+    .redundancy-unit { font-size: 10px; color: var(--text-mute); padding: 3px 4px 3px 0; }
     .redundancy-ratio {
-      font-size: 10px !important;
-      color: var(--text-mute) !important;
-      padding: 3px 7px;
+      font-size: 10.5px;
+      color: var(--text-mute);
+      padding: 4px 7px;
       background: #FAFAF9;
       border-left: 1px solid var(--border-md);
       white-space: nowrap;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
-    .redundancy-ratio .ratio-val {
-      color: var(--text-sec) !important;
-      font-weight: 500 !important;
-    }
+    .redundancy-ratio .ratio-val { color: var(--text-pri); font-weight: 600; }
 
-    /* ─── Action buttons (send / delete) ─── */
+    /* ─── Action buttons ─── */
     .action-btn {
       display: inline-flex;
       align-items: center;
-      gap: 3px;
-      padding: 3px 8px;
+      gap: 4px;
+      padding: 4px 9px;
       border-radius: 5px;
-      font-size: 11px !important;
-      font-weight: 500 !important;
+      font-size: 11px;
+      font-weight: 500;
       border: 1px solid var(--border-md);
       cursor: pointer;
       transition: background 0.15s;
       background: var(--surface);
-      color: var(--text-sec) !important;
+      color: var(--text-pri);
+      white-space: nowrap;
     }
-    .send-btn   { color: #16A34A !important; border-color: #86EFAC; background: #F0FDF4; }
+    .action-btn:hover { background: #F4F2EE; }
+    .send-btn   { color: #16A34A; border-color: #86EFAC; background: #F0FDF4; }
     .send-btn:hover   { background: #DCFCE7; }
-    .delete-btn { color: var(--red) !important; border-color: #FECACA; background: #FFF5F5; }
+    .delete-btn { color: var(--red); border-color: #FECACA; background: #FFF5F5; }
     .delete-btn:hover { background: var(--red-bg); }
+    .primary-btn {
+      color: #FFFFFF;
+      background: #1A1A1A;
+      border-color: #1A1A1A;
+    }
+    .primary-btn:hover { background: #333333; }
+    .calc-btn {
+      color: var(--blue);
+      border-color: #BFDBFE;
+      background: var(--blue-bg);
+    }
+    .calc-btn:hover { background: #DBEAFE; }
 
-    /* ─── Save-dir bar (receiver section) ─── */
-    .save-dir-bar {
-      display: flex;
+    /* ─── Modals / Panels ─── */
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(26, 26, 26, 0.35);
+      z-index: 50;
       align-items: center;
-      gap: 8px;
-      margin-bottom: 20px;
-      padding: 10px 14px;
+      justify-content: center;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: var(--radius);
-      font-size: 12px !important;
-      color: var(--text-sec) !important;
+      border-radius: var(--radius-lg);
+      width: 100%;
+      max-width: 680px;
+      max-height: 85vh;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 16px 40px rgba(0,0,0,0.14);
+      overflow: hidden;
     }
-    .dir-input {
-      flex: 1;
-      padding: 4px 10px;
+    .modal-card.wide { max-width: 920px; }
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      background: #FAFAF9;
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-title { font-size: 14px; font-weight: 600; color: var(--text-pri); }
+    .modal-body { padding: 18px; overflow-y: auto; font-size: 12.5px; }
+    .modal-footer {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 12px 18px;
+      background: #FAFAF9;
+      border-top: 1px solid var(--border);
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 640px) {
+      .form-grid { grid-template-columns: 1fr; }
+    }
+    .form-field label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-sec);
+      margin-bottom: 4px;
+    }
+    .form-field input {
+      width: 100%;
+      padding: 6px 9px;
       border-radius: 6px;
       border: 1px solid var(--border-md);
-      font-size: 12px !important;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-      color: var(--text-pri) !important;
+      font-size: 12.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: var(--text-pri);
       background: var(--bg);
     }
-    .dir-status { font-size: 11px !important; }
-    .dir-status.ok  { color: #16A34A !important; }
-    .dir-status.err { color: var(--red) !important; }
+
+    .calc-result-box {
+      padding: 12px 14px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: #FAFAF9;
+      margin-top: 12px;
+      display: none;
+    }
+    .calc-result-box.visible { display: block; }
+    .calc-kpi-row {
+      display: flex;
+      gap: 20px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .calc-kpi-label { font-size: 11px; color: var(--text-mute); }
+    .calc-kpi-val {
+      font-size: 18px;
+      font-weight: 600;
+      color: var(--text-pri);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    .diag-summary-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .diag-stat-card {
+      padding: 8px 10px;
+      background: #FAFAF9;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    .diag-stat-label { font-size: 10.5px; color: var(--text-mute); margin-bottom: 2px; }
+    .diag-stat-val {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-pri);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      word-break: break-all;
+    }
+
+    .audit-valid { background: var(--green-bg); color: var(--green); border: 1px solid #A7F3D0; }
+    .audit-tampered { background: var(--red-bg); color: var(--red); border: 1px solid #FECACA; }
   </style>
 </head>
 <body>
@@ -672,7 +791,7 @@
 
   <div class="topbar-right">
     <span class="topbar-status disconnected" id="conn-status">Connecting…</span>
-    <span class="topbar-meta">v1.0</span>
+    <span class="topbar-meta">v2.0</span>
   </div>
 </header>
 
@@ -685,25 +804,72 @@
   <section class="mode-section active" id="section-sender" role="tabpanel">
 
     <div class="section-header">
-      <span class="section-logo">FluteGo</span>
-      <span class="mode-badge sender">
-        <span class="dot"></span>
-        Sender
-      </span>
-      <span class="conn-info">
-        <i data-lucide="send" style="width:11px;height:11px;color:#9E9B94"></i>
-        <span id="sender-dest-ip">—</span>
-        <span class="sep">·</span>
-        <span class="port" id="sender-dest-port">:—</span>
-      </span>
+      <div class="section-header-left">
+        <span class="section-logo">FluteGo</span>
+        <span class="mode-badge sender">
+          <span class="dot"></span>
+          Sender
+        </span>
+        <span class="conn-info" data-testid="sender-conn-info">
+          <i data-lucide="send" style="width:11px;height:11px;color:#9E9B94"></i>
+          <span id="sender-dest-ip">—</span>
+          <span class="sep">·</span>
+          <span class="port" id="sender-dest-port">:3400</span>
+        </span>
+        <span class="unified-port-tag" id="sender-unified-port">统一端口 :3400</span>
+      </div>
+      <div class="section-header-right">
+        <button class="action-btn calc-btn" id="open-calc-btn" data-testid="open-calc-btn" onclick="openCalcModal()">
+          <i data-lucide="calculator" style="width:12px;height:12px"></i>
+          冗余定量计算器
+        </button>
+      </div>
     </div>
 
     <div class="save-dir-bar" id="dest-ip-bar">
       <i data-lucide="map-pin" style="width:14px;height:14px;color:#9E9B94;flex-shrink:0"></i>
       <span>目标 IP：</span>
       <input type="text" id="dest-ip-input" class="dir-input" placeholder="接收端 IP，例如 192.168.1.100" />
-      <button class="action-btn" onclick="setDestIP()">设置</button>
+      <button class="action-btn" id="set-dest-btn" onclick="setDestIP()">设置</button>
       <span id="dest-ip-status" class="dir-status"></span>
+    </div>
+
+    <div class="controls-bar" id="sender-controls-bar">
+      <div class="control-group">
+        <span class="control-label">FEC 编码：</span>
+        <select class="fec-select" id="fec-select" data-testid="fec-select">
+          <option value="RaptorQ" selected>RaptorQ</option>
+          <option value="NoCode">NoCode</option>
+        </select>
+      </div>
+
+      <div class="redundancy-group" id="redundancy-group">
+        <span class="redundancy-label">冗余</span>
+        <input type="number" class="redundancy-input" id="redundancy-input"
+               min="0" max="100" step="1" value="15"
+               title="输入冗余百分比 (0-100)，实际 ratio = 输入值/100 + 1" />
+        <span class="redundancy-unit">%</span>
+        <span class="redundancy-ratio">ratio=<span class="ratio-val" id="ratio-display">1.15</span></span>
+      </div>
+
+      <div class="control-group">
+        <span class="control-label">优先级：</span>
+        <select class="fec-select" id="priority-select" data-testid="priority-select">
+          <option value="high">高 (high)</option>
+          <option value="medium" selected>中 (medium)</option>
+          <option value="low">低 (low)</option>
+        </select>
+      </div>
+
+      <div class="control-group">
+        <label class="encrypt-label" for="encrypt-toggle">
+          <input type="checkbox" id="encrypt-toggle" data-testid="encrypt-toggle" />
+          <span>SM4 加密</span>
+        </label>
+        <input type="text" id="sm4-key-input" data-testid="sm4-key-input" class="key-input"
+               placeholder="SM4 密钥 (32位Hex，可选)" />
+        <span id="security-key-mask" class="dir-status"></span>
+      </div>
     </div>
 
     <div class="panels">
@@ -716,23 +882,11 @@
             待传输文件
           </span>
           <div style="display:flex;align-items:center;gap:8px;">
-            <select class="fec-select" id="fec-select">
-              <option value="NoCode">NoCode</option>
-              <option value="RaptorQ">RaptorQ</option>
-            </select>
-            <div class="redundancy-group" id="redundancy-group">
-              <span class="redundancy-label">冗余</span>
-              <input type="number" class="redundancy-input" id="redundancy-input"
-                     min="0" max="100" step="1" value="15"
-                     title="输入冗余百分比 (0-100)，实际 ratio = 输入值/100 + 1" />
-              <span class="redundancy-unit">%</span>
-              <span class="redundancy-ratio">ratio=<span class="ratio-val" id="ratio-display">1.15</span></span>
-            </div>
-            <button class="add-files-btn" id="add-files-btn" onclick="openFilePicker()">
+            <button class="add-files-btn" id="add-files-btn" data-testid="add-files-btn" onclick="openFilePicker()">
               <i data-lucide="plus" style="width:12px;height:12px"></i>
               选择文件
             </button>
-            <button class="action-btn send-btn" id="send-all-btn" onclick="sendAllQueuedFiles()" style="display:none;">
+            <button class="action-btn send-btn" id="send-all-btn" data-testid="send-all-btn" onclick="sendAllQueuedFiles()" style="display:none;">
               <i data-lucide="send" style="width:11px;height:11px"></i> 全部发送
             </button>
             <span class="panel-count" id="sender-active-count">0 files</span>
@@ -746,8 +900,10 @@
                 <th>大小</th>
                 <th>速度</th>
                 <th>FEC</th>
+                <th>优先级</th>
+                <th>安全</th>
                 <th>状态</th>
-                <th>MD5</th>
+                <th>SM3/MD5</th>
                 <th>进度</th>
                 <th>操作</th>
               </tr>
@@ -774,7 +930,9 @@
                 <th>大小</th>
                 <th>均速</th>
                 <th>FEC</th>
-                <th>MD5</th>
+                <th>优先级</th>
+                <th>安全</th>
+                <th>SM3/MD5</th>
               </tr>
             </thead>
             <tbody id="sender-done-tbody"></tbody>
@@ -792,25 +950,34 @@
   <section class="mode-section" id="section-receiver" role="tabpanel">
 
     <div class="section-header">
-      <span class="section-logo">FluteGo</span>
-      <span class="mode-badge receiver">
-        <span class="dot"></span>
-        Receiver
-      </span>
-      <span class="conn-info">
-        <i data-lucide="download" style="width:11px;height:11px;color:#9E9B94"></i>
-        <span id="recv-dest-ip">—</span>
-        <span class="sep">·</span>
-        <span class="port" id="recv-dest-port">:—</span>
-      </span>
+      <div class="section-header-left">
+        <span class="section-logo">FluteGo</span>
+        <span class="mode-badge receiver">
+          <span class="dot"></span>
+          Receiver
+        </span>
+        <span class="conn-info" data-testid="recv-conn-info">
+          <i data-lucide="download" style="width:11px;height:11px;color:#9E9B94"></i>
+          <span id="recv-dest-ip">—</span>
+          <span class="sep">·</span>
+          <span class="port" id="recv-dest-port">:3400</span>
+        </span>
+        <span class="unified-port-tag" id="recv-unified-port">统一端口 :3400</span>
+      </div>
+      <div class="section-header-right">
+        <button class="action-btn" id="open-audit-btn" data-testid="open-audit-btn" onclick="openAuditPanel()">
+          <i data-lucide="shield-check" style="width:12px;height:12px"></i>
+          审计日志 (链式哈希校验)
+        </button>
+      </div>
     </div>
 
     <div class="save-dir-bar">
       <i data-lucide="folder" style="width:14px;height:14px;color:#9E9B94;flex-shrink:0"></i>
       <span>保存目录：</span>
       <input type="text" id="save-dir-input" class="dir-input" placeholder="输入服务器端保存路径" />
-      <button class="action-btn" onclick="setSaveDir()">设置</button>
-      <button class="action-btn" onclick="browseDir()">浏览</button>
+      <button class="action-btn" id="set-save-dir-btn" onclick="setSaveDir()">设置</button>
+      <button class="action-btn" id="browse-dir-btn" onclick="browseDir()">浏览</button>
       <span id="save-dir-status" class="dir-status"></span>
     </div>
 
@@ -833,9 +1000,12 @@
                 <th>文件名</th>
                 <th>大小</th>
                 <th>速度</th>
-                <th>MD5</th>
+                <th>分片</th>
+                <th>安全/验签</th>
+                <th>SM3/MD5</th>
                 <th>进度</th>
                 <th>状态</th>
+                <th>诊断</th>
               </tr>
             </thead>
             <tbody id="recv-active-tbody"></tbody>
@@ -860,8 +1030,11 @@
                 <th>大小</th>
                 <th>均速</th>
                 <th>FEC</th>
-                <th>MD5</th>
+                <th>分片/恢复</th>
+                <th>安全/验签</th>
+                <th>SM3/MD5</th>
                 <th>验证</th>
+                <th>诊断</th>
               </tr>
             </thead>
             <tbody id="recv-done-tbody"></tbody>
@@ -873,6 +1046,137 @@
   </section>
 
 </div><!-- /page -->
+
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<!--  REDUNDANCY CALCULATOR MODAL                                       -->
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<div class="modal-backdrop" id="calc-modal" data-testid="calc-modal" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-header">
+      <span class="modal-title">冗余定量计算器 (RaptorQ 二项尾概率模型)</span>
+      <button class="action-btn" id="calc-close-x" onclick="closeCalcModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-grid">
+        <div class="form-field">
+          <label for="calc-filesize-input">文件大小 (Bytes)</label>
+          <input type="number" id="calc-filesize-input" min="1" value="10485760" />
+        </div>
+        <div class="form-field">
+          <label for="calc-loss-input">预期丢包率 (%)</label>
+          <input type="number" id="calc-loss-input" min="0" max="95" step="0.5" value="10" />
+        </div>
+        <div class="form-field">
+          <label for="calc-target-input">目标失败概率</label>
+          <input type="text" id="calc-target-input" value="1e-6" />
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <button class="action-btn primary-btn" id="calc-submit-btn" data-testid="calc-submit-btn" onclick="runRedundancyCalc()">
+          开始计算
+        </button>
+        <span id="calc-error" class="dir-status err"></span>
+      </div>
+
+      <div class="calc-result-box" id="calc-result" data-testid="calc-result">
+        <div class="calc-kpi-row">
+          <div>
+            <div class="calc-kpi-label">推荐最小冗余率</div>
+            <div class="calc-kpi-val" id="calc-rec-pct">—</div>
+          </div>
+          <div>
+            <div class="calc-kpi-label">推荐 Ratio</div>
+            <div class="calc-kpi-val" id="calc-rec-ratio">—</div>
+          </div>
+          <div>
+            <div class="calc-kpi-label">达成失败概率</div>
+            <div class="calc-kpi-val" id="calc-achieved-prob">—</div>
+          </div>
+        </div>
+        <div id="calc-symbols-info" style="color:var(--text-sec);margin-bottom:4px;"></div>
+        <div id="calc-waste-info" style="font-weight:500;"></div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="action-btn" id="calc-close-btn" onclick="closeCalcModal()">关闭</button>
+      <button class="action-btn send-btn" id="calc-apply-btn" data-testid="calc-apply-btn" onclick="applyCalculatedRedundancy()" disabled>
+        应用推荐值
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<!--  RECEIVER DIAGNOSTICS MODAL                                        -->
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<div class="modal-backdrop" id="diag-modal" data-testid="diag-modal" role="dialog" aria-modal="true">
+  <div class="modal-card wide">
+    <div class="modal-header">
+      <span class="modal-title" id="diag-title">分片接收诊断</span>
+      <button class="action-btn" id="diag-close-x" onclick="closeDiagModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="diag-summary-grid" id="diag-summary"></div>
+      <div class="table-scroll">
+        <table class="file-table">
+          <thead>
+            <tr>
+              <th>分片索引</th>
+              <th>已收符号 / 需求</th>
+              <th>FEC 修复符号</th>
+              <th>分片状态</th>
+            </tr>
+          </thead>
+          <tbody id="diag-chunks-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="action-btn" id="diag-close-btn" onclick="closeDiagModal()">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<!--  AUDIT LOG PANEL / MODAL                                           -->
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<div class="modal-backdrop" id="audit-panel" data-testid="audit-panel" role="dialog" aria-modal="true">
+  <div class="modal-card wide">
+    <div class="modal-header">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span class="modal-title">审计日志 (SM3 链式哈希校验)</span>
+        <span class="status-badge" id="audit-chain-badge" data-testid="audit-chain-badge">检测中…</span>
+        <span class="panel-count" id="audit-total-count">0 entries</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button class="action-btn" id="audit-refresh-btn" onclick="loadAuditLogs()">刷新</button>
+        <button class="action-btn" id="audit-close-x" onclick="closeAuditPanel()">✕</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="table-scroll">
+        <table class="file-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>时间</th>
+              <th>事件</th>
+              <th>FDT ID</th>
+              <th>文件名</th>
+              <th>详情</th>
+              <th>PrevHash</th>
+              <th>Hash</th>
+            </tr>
+          </thead>
+          <tbody id="audit-entries-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="action-btn" id="audit-close-btn" onclick="closeAuditPanel()">关闭</button>
+    </div>
+  </div>
+</div>
 
 <!-- Hidden file input -->
 <input type="file" id="file-input" multiple style="display:none" />
@@ -894,6 +1198,7 @@
   let wsConnected = false;
   let wsRetryDelay = 1000;
   let modeAutoSwitched = false;
+  let lastCalcResult = null;
 
   // ══════════════════════════════════════════════════════════════════
   //  Redundancy ratio control
@@ -902,6 +1207,9 @@
   const ratioDisplay    = document.getElementById('ratio-display');
   const redundancyGroup = document.getElementById('redundancy-group');
   const fecSelect       = document.getElementById('fec-select');
+  const prioritySelect  = document.getElementById('priority-select');
+  const encryptToggle   = document.getElementById('encrypt-toggle');
+  const sm4KeyInput     = document.getElementById('sm4-key-input');
 
   function ratioToPercent(ratio) {
     return Math.round((ratio - 1) * 100);
@@ -944,11 +1252,18 @@
     updateRatioDisplay();
   });
   fecSelect.addEventListener('change', updateRedundancyGroupState);
+  prioritySelect.addEventListener('change', renderAll);
+  encryptToggle.addEventListener('change', () => {
+    renderAll();
+    syncSecurityToggle();
+  });
 
   // ══════════════════════════════════════════════════════════════════
   //  Init
   // ══════════════════════════════════════════════════════════════════
   async function init() {
+    updateRedundancyGroupState();
+
     // 1. Fetch /api/status
     try {
       const s = await fetch(API_BASE + '/api/status').then(r => r.json());
@@ -956,7 +1271,13 @@
       applyRedundancyFromStatus(s);
     } catch (_) {}
 
-    // 2. Fallback snapshot via REST (before WebSocket connects)
+    // 2. Fetch /api/security
+    try {
+      const sec = await fetch(API_BASE + '/api/security').then(r => r.json());
+      applySecurityConfig(sec);
+    } catch (_) {}
+
+    // 3. Fallback snapshot via REST (before WebSocket connects)
     try {
       const list = await fetch(API_BASE + '/api/transfers').then(r => r.json());
       if (Array.isArray(list)) {
@@ -965,8 +1286,41 @@
       }
     } catch (_) {}
 
-    // 3. Open WebSocket with auto-reconnect
+    // 4. Open WebSocket with auto-reconnect
     connectWS();
+  }
+
+  function applySecurityConfig(sec) {
+    if (!sec) return;
+    if (typeof sec.sm4Enabled === 'boolean') {
+      encryptToggle.checked = sec.sm4Enabled;
+    }
+    const maskEl = document.getElementById('security-key-mask');
+    if (maskEl) {
+      maskEl.textContent = sec.sm4KeySet && sec.sm4KeyMask ? ('已配置密钥 ' + sec.sm4KeyMask) : '';
+      maskEl.className = sec.sm4KeySet ? 'dir-status ok' : 'dir-status';
+    }
+  }
+
+  async function syncSecurityToggle() {
+    try {
+      const payload = { sm4Enabled: !!encryptToggle.checked };
+      const keyVal = sm4KeyInput.value.trim();
+      if (keyVal) payload.sm4KeyHex = keyVal;
+      const resp = await fetch(API_BASE + '/api/security', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (resp.ok) {
+        const sec = await resp.json();
+        const maskEl = document.getElementById('security-key-mask');
+        if (maskEl && sec.sm4KeySet && sec.sm4KeyMask) {
+          maskEl.textContent = '已配置密钥 ' + sec.sm4KeyMask;
+          maskEl.className = 'dir-status ok';
+        }
+      }
+    } catch (_) {}
   }
 
   // ══════════════════════════════════════════════════════════════════
@@ -993,9 +1347,7 @@
       scheduleReconnect();
     };
 
-    ws.onerror = () => {
-      // onclose will fire after onerror; nothing extra needed here
-    };
+    ws.onerror = () => {};
 
     ws.onmessage = ({ data }) => {
       let msg;
@@ -1007,7 +1359,6 @@
         if (Array.isArray(list)) {
           list.forEach(r => {
             transfers[r.fdtId] = r;
-            // Remove queued entries that have a real transfer record now
             removeMatchingQueued(r);
           });
         }
@@ -1033,7 +1384,6 @@
     const el = document.getElementById('conn-status');
     if (connected) {
       el.className = 'topbar-status';
-      // Extract port from API_BASE, e.g. "http://localhost:8080" → "8080"
       const portMatch = API_BASE.match(/:(\d+)$/);
       const port = portMatch ? portMatch[1] : '8080';
       el.textContent = 'Connected · :' + port;
@@ -1044,13 +1394,16 @@
   }
 
   function applyStatus(s) {
-    const ip   = s.destIP   || '—';
-    const port = s.filePort ? ':' + s.filePort : ':—';
+    const ip       = s.destIP   || '—';
+    const filePort = s.filePort || 3400;
+    const portText = ':' + filePort;
 
     document.getElementById('sender-dest-ip').textContent   = ip;
-    document.getElementById('sender-dest-port').textContent = port;
+    document.getElementById('sender-dest-port').textContent = portText;
     document.getElementById('recv-dest-ip').textContent     = ip;
-    document.getElementById('recv-dest-port').textContent   = port;
+    document.getElementById('recv-dest-port').textContent   = portText;
+    document.getElementById('sender-unified-port').textContent = '统一端口 ' + portText;
+    document.getElementById('recv-unified-port').textContent   = '统一端口 ' + portText;
 
     if (s.saveDir) {
       document.getElementById('save-dir-input').value = s.saveDir;
@@ -1060,9 +1413,7 @@
     }
     updateRecvReadyBadge(s.receiverReady);
 
-    // 自动根据后端 mode 设置前端显示
     if (!modeAutoSwitched && s.mode) {
-      console.log('[applyStatus] switching to mode:', s.mode);
       switchMode(s.mode);
       modeAutoSwitched = true;
     }
@@ -1096,7 +1447,6 @@
     const rA = list.filter(r => r.role === 'receiver' && isActive(r.status));
     const rD = list.filter(r => r.role === 'receiver' && !isActive(r.status));
 
-    // Merge locally queued files into sender active
     const queuedNorm = queuedFiles.map(normalizeQueued);
     renderActiveSenderTable('sender-active-tbody', [...sA, ...queuedNorm]);
     renderDoneSenderTable  ('sender-done-tbody',   sD);
@@ -1108,38 +1458,34 @@
     setCount('recv-active-count',   rA.length);
     setCount('recv-done-count',     rD.length);
 
-    // 更新"全部发送"按钮显示状态
     updateSendAllButton();
-
-    // Re-render lucide icons for any new SVG placeholders
-    // lucide.createIcons() - offline fallback
-    try { if (typeof lucide !== 'undefined') lucide.createIcons(); } catch (_) {}
+    try { if (window.lucide && window.lucide.createIcons) window.lucide.createIcons(); } catch (_) {}
   }
 
   function setCount(id, n) {
     document.getElementById(id).textContent = n + ' file' + (n === 1 ? '' : 's');
   }
 
-  // ── Sender active table (cols: 文件名 大小 速度 FEC 状态 MD5 进度 操作) ──
+  // ── Sender active table ──
   function renderActiveSenderTable(tbodyId, items) {
     const tbody = document.getElementById(tbodyId);
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="8" class="empty-state">暂无传输任务</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="10" class="empty-state">暂无传输任务</td></tr>';
       return;
     }
     tbody.innerHTML = items.map(r => {
-      const si      = statusInfo(r.role, r.status);
-      const pct     = progressPct(r.progress);
+      const si       = statusInfo(r.role, r.status);
+      const pct      = progressPct(r.progress);
       const isFailed = r.status === 'failed';
       const actionCell = r._isQueued
         ? (r._sending
-          ? '<td></td>'  // sending in progress — buttons hidden, WS record will replace
+          ? '<td></td>'
           : `<td>
               <div style="display:flex;gap:4px;">
-                <button class="action-btn send-btn" data-qkey="${escHtml(r._qkey)}">
+                <button class="action-btn send-btn" data-qkey="${escHtml(r._qkey)}" data-testid="send-file-btn">
                   <i data-lucide="send" style="width:11px;height:11px"></i> 发送
                 </button>
-                <button class="action-btn delete-btn" data-qkey="${escHtml(r._qkey)}">
+                <button class="action-btn delete-btn" data-qkey="${escHtml(r._qkey)}" data-testid="delete-file-btn">
                   <i data-lucide="trash-2" style="width:11px;height:11px"></i> 删除
                 </button>
               </div>
@@ -1147,19 +1493,21 @@
         : '<td></td>';
       return `
         <tr${isFailed ? ' class="row-failed"' : ''}>
-          <td><div class="file-name">
+          <td><div class="file-name" title="${escHtml(r.fileName)}">
             <i data-lucide="${fileIcon(r.fileName)}" class="file-icon" style="width:13px;height:13px"></i>
             ${truncName(r.fileName)}
           </div></td>
           <td><span class="size">${fmtSize(r.fileSize)}</span></td>
           <td><span class="speed${r.speedMbps > 0 ? ' active' : ' idle'}">${fmtSpeed(r.speedMbps)}</span></td>
           <td><span class="fec-badge ${fecClass(r.fecType)}">${escHtml(r.fecType || '—')}</span></td>
+          <td>${priorityBadge(r.priority)}</td>
+          <td>${encryptBadge(r.encrypted)}</td>
           <td>
             <span class="status-badge ${si.cssClass}">
               <span class="s-dot"></span>${si.label}
             </span>
           </td>
-          <td><span class="md5">${fmtMd5(r.md5)}</span></td>
+          <td><span class="md5">${fmtDigest(r)}</span></td>
           <td>
             <div class="progress-wrap">
               <div class="progress-bar">
@@ -1172,7 +1520,6 @@
         </tr>`;
     }).join('');
 
-    // Bind action buttons using event delegation (XSS-safe)
     tbody.querySelectorAll('.send-btn').forEach(btn => {
       btn.addEventListener('click', () => sendQueuedFile(btn.dataset.qkey));
     });
@@ -1181,49 +1528,53 @@
     });
   }
 
-  // ── Sender done table (cols: 文件名 大小 均速 FEC MD5) ──
+  // ── Sender done table ──
   function renderDoneSenderTable(tbodyId, items) {
     const tbody = document.getElementById(tbodyId);
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="empty-state">暂无完成记录</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-state">暂无完成记录</td></tr>';
       return;
     }
     tbody.innerHTML = items.map(r => {
       const isFailed = r.status === 'failed';
       return `
         <tr${isFailed ? ' class="row-failed"' : ''}>
-          <td><div class="file-name">
+          <td><div class="file-name" title="${escHtml(r.fileName)}">
             <i data-lucide="${fileIcon(r.fileName)}" class="file-icon" style="width:13px;height:13px"></i>
             ${truncName(r.fileName)}
           </div></td>
           <td><span class="size">${fmtSize(r.fileSize)}</span></td>
           <td><span class="speed">${fmtSpeed(r.speedMbps)}</span></td>
           <td><span class="fec-badge ${fecClass(r.fecType)}">${escHtml(r.fecType || '—')}</span></td>
-          <td><span class="md5">${fmtMd5(r.md5)}</span></td>
+          <td>${priorityBadge(r.priority)}</td>
+          <td>${encryptBadge(r.encrypted)}</td>
+          <td><span class="md5">${fmtDigest(r)}</span></td>
         </tr>`;
     }).join('');
   }
 
-  // ── Receiver active table (cols: 文件名 大小 速度 MD5 进度 状态) ──
+  // ── Receiver active table ──
   function renderActiveReceiverTable(tbodyId, items) {
     const tbody = document.getElementById(tbodyId);
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="empty-state">暂无传输任务</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-state">暂无传输任务</td></tr>';
       return;
     }
     tbody.innerHTML = items.map(r => {
-      const si      = statusInfo(r.role, r.status);
-      const pct     = progressPct(r.progress);
+      const si       = statusInfo(r.role, r.status);
+      const pct      = progressPct(r.progress);
       const isFailed = r.status === 'failed';
       return `
         <tr${isFailed ? ' class="row-failed"' : ''}>
-          <td><div class="file-name">
+          <td><div class="file-name" title="${escHtml(r.fileName)}">
             <i data-lucide="${fileIcon(r.fileName)}" class="file-icon" style="width:13px;height:13px"></i>
             ${truncName(r.fileName)}
           </div></td>
           <td><span class="size">${fmtSize(r.fileSize)}</span></td>
           <td><span class="speed${r.speedMbps > 0 ? ' active' : ' idle'}">${fmtSpeed(r.speedMbps)}</span></td>
-          <td><span class="md5">${fmtMd5(r.md5)}</span></td>
+          <td>${chunkCell(r)}</td>
+          <td>${recvSecurityCell(r)}</td>
+          <td><span class="md5">${fmtDigest(r)}</span></td>
           <td>
             <div class="progress-wrap">
               <div class="progress-bar">
@@ -1237,15 +1588,22 @@
               <span class="s-dot"></span>${si.label}
             </span>
           </td>
+          <td>
+            <button class="action-btn diag-btn" data-fdtid="${r.fdtId}" data-testid="diag-btn-${r.fdtId}">
+              详情/诊断
+            </button>
+          </td>
         </tr>`;
     }).join('');
+
+    bindDiagButtons(tbody);
   }
 
-  // ── Receiver done table (cols: 文件名 大小 均速 FEC MD5 验证) ──
+  // ── Receiver done table ──
   function renderDoneReceiverTable(tbodyId, items) {
     const tbody = document.getElementById(tbodyId);
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="empty-state">暂无完成记录</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-state">暂无完成记录</td></tr>';
       return;
     }
     tbody.innerHTML = items.map(r => {
@@ -1253,25 +1611,40 @@
       const isFailed = r.status === 'failed';
       return `
         <tr${isFailed ? ' class="row-failed"' : ''}>
-          <td><div class="file-name">
+          <td><div class="file-name" title="${escHtml(r.fileName)}">
             <i data-lucide="${fileIcon(r.fileName)}" class="file-icon" style="width:13px;height:13px"></i>
             ${truncName(r.fileName)}
           </div></td>
           <td><span class="size">${fmtSize(r.fileSize)}</span></td>
           <td><span class="speed">${fmtSpeed(r.speedMbps)}</span></td>
           <td><span class="fec-badge ${fecClass(r.fecType)}">${escHtml(r.fecType || '—')}</span></td>
-          <td><span class="md5">${fmtMd5(r.md5)}</span></td>
+          <td>${chunkCell(r)}</td>
+          <td>${recvSecurityCell(r)}</td>
+          <td><span class="md5">${fmtDigest(r)}</span></td>
           <td>
             <span class="status-badge ${si.cssClass}">
               <span class="s-dot"></span>${si.label}
             </span>
           </td>
+          <td>
+            <button class="action-btn diag-btn" data-fdtid="${r.fdtId}" data-testid="diag-btn-${r.fdtId}">
+              详情/诊断
+            </button>
+          </td>
         </tr>`;
     }).join('');
+
+    bindDiagButtons(tbody);
+  }
+
+  function bindDiagButtons(tbody) {
+    tbody.querySelectorAll('.diag-btn').forEach(btn => {
+      btn.addEventListener('click', () => openDiagnostics(btn.dataset.fdtid));
+    });
   }
 
   // ══════════════════════════════════════════════════════════════════
-  //  Format helpers
+  //  Format & Badge helpers
   // ══════════════════════════════════════════════════════════════════
   function fmtSize(bytes) {
     if (!bytes || bytes <= 0) return '—';
@@ -1287,15 +1660,72 @@
     return mbPerSec.toFixed(1) + ' MB/s';
   }
 
-  function fmtMd5(md5) {
-    if (!md5 || md5 === '—' || md5.length < 8) return md5 || '—';
-    return md5.slice(0, 4) + '…' + md5.slice(-4);
+  function fmtHashStr(h) {
+    if (!h || h === '—' || h.length < 8) return h || '—';
+    return h.slice(0, 4) + '…' + h.slice(-4);
+  }
+
+  function fmtDigest(r) {
+    if (r.sm3) {
+      return `<span title="SM3: ${escHtml(r.sm3)}">SM3:${escHtml(fmtHashStr(r.sm3))}</span>`;
+    }
+    if (r.md5 && r.md5 !== '—') {
+      return `<span title="MD5: ${escHtml(r.md5)}">${escHtml(fmtHashStr(r.md5))}</span>`;
+    }
+    return '—';
+  }
+
+  function priorityBadge(prio) {
+    const p = (prio || 'medium').toLowerCase();
+    if (p === 'high') {
+      return '<span class="prio-badge prio-high" data-testid="priority-badge">高</span>';
+    }
+    if (p === 'low') {
+      return '<span class="prio-badge prio-low" data-testid="priority-badge">低</span>';
+    }
+    return '<span class="prio-badge prio-medium" data-testid="priority-badge">中</span>';
+  }
+
+  function encryptBadge(enc) {
+    if (enc) {
+      return '<span class="sec-badge sec-enc" data-testid="encrypt-badge">SM4</span>';
+    }
+    return '<span class="sec-badge sec-plain">明文</span>';
+  }
+
+  function sigBadge(sig) {
+    if (sig === 'verified') {
+      return '<span class="sig-badge sig-verified" data-testid="sig-badge">已验签</span>';
+    }
+    if (sig === 'failed') {
+      return '<span class="sig-badge sig-failed" data-testid="sig-badge">验签失败</span>';
+    }
+    return '<span class="sig-badge sig-none" data-testid="sig-badge">未签名</span>';
+  }
+
+  function recvSecurityCell(r) {
+    const parts = [sigBadge(r.sigVerified)];
+    if (r.encrypted) {
+      parts.push(' <span class="sec-badge sec-enc" data-testid="encrypt-badge">SM4</span>');
+    }
+    return parts.join('');
+  }
+
+  function chunkCell(r) {
+    const done = r.chunksDone || 0;
+    const total = r.chunksTotal || 0;
+    const rec = r.chunksRecovered || 0;
+    let html = `<span class="chunk-stat" data-testid="chunk-progress">${total > 0 ? (done + '/' + total) : '—'}</span>`;
+    if (rec > 0) {
+      html += `<span class="rec-badge" data-testid="recovered-badge">恢复 ${rec}</span>`;
+    }
+    return html;
   }
 
   function progressPct(p) {
     if (!p || p <= 0) return 0;
-    if (p > 1) return Math.min(100, Math.round(p));       // already 0-100
-    return Math.min(100, Math.round(p * 100));             // 0.0-1.0
+    if (p > 1) return Math.min(100, Math.round(p));
+    return Math.min(100, Math.round(p * 100));
   }
 
   function truncName(name) {
@@ -1306,20 +1736,17 @@
   }
 
   function escHtml(s) {
-    return String(s)
+    return String(s == null ? '' : s)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
   }
 
-  // ── FEC CSS class ──
+  // ── FEC CSS class (only NoCode and RaptorQ) ──
   function fecClass(fecType) {
-    switch (fecType) {
-      case 'RaptorQ':     return 'fec-raptorq';
-      case 'ReedSolomon': return 'fec-rs';
-      default:            return 'fec-nocode';
-    }
+    if (fecType === 'RaptorQ') return 'fec-raptorq';
+    return 'fec-nocode';
   }
 
   // ── File icon by extension ──
@@ -1355,19 +1782,15 @@
         ? { cssClass: 'status-receiving', label: '正在接收' }
         : { cssClass: 'status-started',  label: '发送中' };
     }
-    // pending (or any unknown)
     return { cssClass: 'status-waiting', label: '等待中' };
   }
 
   // ══════════════════════════════════════════════════════════════════
-  //  File picker (pure UI — no backend call)
+  //  File picker & Queued files
   // ══════════════════════════════════════════════════════════════════
-
-  // Remove queued entry when a real transfer record for the same file appears
   function removeMatchingQueued(record) {
     if (!record || record.role !== 'sender') return;
     queuedFiles = queuedFiles.filter(e => {
-      const key = e.file.name + '_' + e.file.size;
       return record.fileName !== e.file.name || record.fileSize !== e.file.size;
     });
   }
@@ -1386,7 +1809,9 @@
       status:    isSending ? 'transferring' : (entry.error ? 'failed' : 'queued'),
       progress:  0,
       speedMbps: 0,
-      fecType:   '—',
+      fecType:   fecSelect.value,
+      priority:  prioritySelect.value,
+      encrypted: !!encryptToggle.checked,
       md5:       '—',
     };
   }
@@ -1410,17 +1835,24 @@
     this.value = '';
   });
 
-  // ══════════════════════════════════════════════════════════════════
-  //  Queued-file actions
-  // ══════════════════════════════════════════════════════════════════
+  function buildSendFormData(file) {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('fecType', fecSelect.value);
+    fd.append('redundancyRatio', getRedundancyRatio().toFixed(2));
+    fd.append('priority', prioritySelect.value);
+    fd.append('encrypt', encryptToggle.checked ? 'true' : 'false');
+    const keyVal = sm4KeyInput.value.trim();
+    if (keyVal) {
+      fd.append('sm4Key', keyVal);
+    }
+    return fd;
+  }
+
   async function sendQueuedFile(key) {
     const entry = queuedFiles.find(e => e.key === key);
     if (!entry || entry.sending) return;
-    const fecType = document.getElementById('fec-select').value;
-    const fd = new FormData();
-    fd.append('file', entry.file);
-    fd.append('fecType', fecType);
-    fd.append('redundancyRatio', getRedundancyRatio().toFixed(2));
+    const fd = buildSendFormData(entry.file);
 
     entry.sending = true;
     entry.error   = false;
@@ -1432,8 +1864,6 @@
         entry.error   = true;
         entry.sending = false;
       }
-      // Keep entry in queuedFiles even on success — it shows "sending" state
-      // and will be removed only when the WS transfer record arrives.
     } catch (_) {
       entry.error   = true;
       entry.sending = false;
@@ -1446,54 +1876,261 @@
     renderAll();
   }
 
-  // ══════════════════════════════════════════════════════════════════
-  //  Send all queued files
-  // ══════════════════════════════════════════════════════════════════
   function updateSendAllButton() {
     const btn = document.getElementById('send-all-btn');
     if (!btn) return;
-    // 只有当有待发送的文件时才显示按钮
     const hasQueued = queuedFiles.some(e => !e.sending && !e.error);
     btn.style.display = hasQueued ? 'inline-flex' : 'none';
   }
 
   async function sendAllQueuedFiles() {
-    const fecType = document.getElementById('fec-select').value;
-    const redundancyRatio = getRedundancyRatio().toFixed(2);
-    // 获取所有未发送的文件
     const toSend = queuedFiles.filter(e => !e.sending && !e.error);
     if (!toSend.length) return;
 
-    // 依次发送所有文件
     for (const entry of toSend) {
       entry.sending = true;
       renderAll();
 
-      const fd = new FormData();
-      fd.append('file', entry.file);
-      fd.append('fecType', fecType);
-      fd.append('redundancyRatio', redundancyRatio);
-
+      const fd = buildSendFormData(entry.file);
       try {
         const resp = await fetch(API_BASE + '/api/send', { method: 'POST', body: fd });
         if (!resp.ok) {
           entry.error = true;
           entry.sending = false;
         }
-        // Keep entry in queuedFiles even on success — WS will remove it
-        // when the transfer record becomes active.
       } catch (_) {
         entry.error = true;
         entry.sending = false;
       }
       renderAll();
-      // 每个文件之间短暂延迟，避免并发冲突
       await new Promise(resolve => setTimeout(resolve, 100));
     }
   }
 
   // ══════════════════════════════════════════════════════════════════
-  //  Sender dest IP
+  //  Redundancy Calculator Modal
+  // ══════════════════════════════════════════════════════════════════
+  function openCalcModal() {
+    lastCalcResult = null;
+    document.getElementById('calc-apply-btn').disabled = true;
+    document.getElementById('calc-error').textContent = '';
+    document.getElementById('calc-result').classList.remove('visible');
+    if (queuedFiles.length > 0 && queuedFiles[0].file.size > 0) {
+      document.getElementById('calc-filesize-input').value = queuedFiles[0].file.size;
+    }
+    document.getElementById('calc-modal').classList.add('open');
+  }
+
+  function closeCalcModal() {
+    document.getElementById('calc-modal').classList.remove('open');
+  }
+
+  async function runRedundancyCalc() {
+    const errEl = document.getElementById('calc-error');
+    const resBox = document.getElementById('calc-result');
+    const applyBtn = document.getElementById('calc-apply-btn');
+    errEl.textContent = '';
+
+    const fileSize = parseInt(document.getElementById('calc-filesize-input').value, 10);
+    const lossPct  = parseFloat(document.getElementById('calc-loss-input').value);
+    const targetProb = parseFloat(document.getElementById('calc-target-input').value);
+
+    if (!fileSize || fileSize <= 0) {
+      errEl.textContent = '请输入有效的文件大小';
+      return;
+    }
+    if (isNaN(lossPct) || lossPct < 0 || lossPct >= 100) {
+      errEl.textContent = '丢包率需在 0–99% 之间';
+      return;
+    }
+
+    try {
+      const resp = await fetch(API_BASE + '/api/redundancy/calc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileSize: fileSize,
+          lossRate: lossPct / 100.0,
+          targetFailProb: isNaN(targetProb) ? 1e-6 : targetProb,
+          actualRatio: getRedundancyRatio(),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        errEl.textContent = data.error || '计算失败';
+        return;
+      }
+      lastCalcResult = data;
+
+      document.getElementById('calc-rec-pct').textContent = Number(data.recommendedPct).toFixed(1) + '%';
+      document.getElementById('calc-rec-ratio').textContent = Number(data.recommendedRatio).toFixed(2);
+      document.getElementById('calc-achieved-prob').textContent =
+        data.achievedFailProb > 0 ? Number(data.achievedFailProb).toExponential(2) : '0';
+
+      document.getElementById('calc-symbols-info').textContent =
+        `每分片源符号 ${data.sourceSymbols} 个，需发送 ${data.minSymbols} 个符号（含修复符号 ${data.repairSymbols} 个）`;
+
+      const wasteEl = document.getElementById('calc-waste-info');
+      if (data.underProvisioned) {
+        wasteEl.style.color = 'var(--red)';
+        wasteEl.textContent =
+          `当前配置 (${Number(data.actualRatio).toFixed(2)}) 冗余不足：差 ${Math.abs(Number(data.wastePct)).toFixed(1)}%（约 ${fmtSize(Math.abs(data.wasteBytes))}），存在解码失败风险`;
+      } else {
+        wasteEl.style.color = 'var(--green)';
+        wasteEl.textContent =
+          `对比当前配置 (${Number(data.actualRatio).toFixed(2)})：多余冗余 ${Number(data.wastePct).toFixed(1)}%（约 ${fmtSize(data.wasteBytes)}）`;
+      }
+
+      resBox.classList.add('visible');
+      applyBtn.disabled = false;
+    } catch (_) {
+      errEl.textContent = '请求失败';
+    }
+  }
+
+  function applyCalculatedRedundancy() {
+    if (!lastCalcResult) return;
+    let pct = Math.ceil(lastCalcResult.recommendedPct);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    redundancyInput.value = pct;
+    if (fecSelect.value === 'NoCode' && pct > 0) {
+      fecSelect.value = 'RaptorQ';
+      updateRedundancyGroupState();
+    }
+    updateRatioDisplay();
+    closeCalcModal();
+  }
+
+  // ══════════════════════════════════════════════════════════════════
+  //  Receiver Diagnostics Modal
+  // ══════════════════════════════════════════════════════════════════
+  async function openDiagnostics(fdtId) {
+    const modal = document.getElementById('diag-modal');
+    const summaryEl = document.getElementById('diag-summary');
+    const tbody = document.getElementById('diag-chunks-tbody');
+    document.getElementById('diag-title').textContent = `分片接收诊断 — FDT #${fdtId}`;
+    summaryEl.innerHTML = '<div class="empty-state">加载中…</div>';
+    tbody.innerHTML = '';
+    modal.classList.add('open');
+
+    try {
+      const resp = await fetch(API_BASE + '/api/diagnostics?fdtId=' + encodeURIComponent(fdtId));
+      const data = await resp.json();
+      const item = (data.transfers && data.transfers[0]) || null;
+      if (!item) {
+        summaryEl.innerHTML = '<div class="empty-state">未找到该传输记录的诊断数据</div>';
+        return;
+      }
+
+      document.getElementById('diag-title').textContent = `分片接收诊断 — ${item.fileName} (FDT #${item.fdtId})`;
+      summaryEl.innerHTML = `
+        <div class="diag-stat-card">
+          <div class="diag-stat-label">分片进度</div>
+          <div class="diag-stat-val">${item.chunksDone}/${item.chunksTotal} (FEC恢复 ${item.chunksRecovered})</div>
+        </div>
+        <div class="diag-stat-card">
+          <div class="diag-stat-label">最后收包时间</div>
+          <div class="diag-stat-val" data-testid="diag-last-packet">${escHtml(item.lastPacketTime || '—')}</div>
+        </div>
+        <div class="diag-stat-card">
+          <div class="diag-stat-label">SM2 验签</div>
+          <div class="diag-stat-val">${sigBadge(item.sigVerified)} ${item.encrypted ? '<span class="sec-badge sec-enc">SM4</span>' : ''}</div>
+        </div>
+        <div class="diag-stat-card">
+          <div class="diag-stat-label">SM3 摘要</div>
+          <div class="diag-stat-val">${escHtml(item.sm3 || '—')}</div>
+        </div>
+      `;
+
+      const chunks = item.chunks || [];
+      if (!chunks.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="empty-state">暂无分片级明细</td></tr>';
+      } else {
+        tbody.innerHTML = chunks.map(c => `
+          <tr>
+            <td>#${c.chunkIndex}</td>
+            <td class="chunk-stat">${c.symbolsReceived} / ${c.symbolsNeeded}</td>
+            <td class="chunk-stat">${c.repairUsed}</td>
+            <td><span class="fec-badge ${c.status === 'recovered' ? 'sec-enc' : (c.status === 'failed' ? 'prio-high' : 'sig-verified')}">${escHtml(c.status)}</span></td>
+          </tr>
+        `).join('');
+      }
+    } catch (_) {
+      summaryEl.innerHTML = '<div class="empty-state">获取诊断数据失败</div>';
+    }
+  }
+
+  function closeDiagModal() {
+    document.getElementById('diag-modal').classList.remove('open');
+  }
+
+  // ══════════════════════════════════════════════════════════════════
+  //  Audit Log Panel
+  // ══════════════════════════════════════════════════════════════════
+  function openAuditPanel() {
+    document.getElementById('audit-panel').classList.add('open');
+    loadAuditLogs();
+  }
+
+  function closeAuditPanel() {
+    document.getElementById('audit-panel').classList.remove('open');
+  }
+
+  async function loadAuditLogs() {
+    const badge = document.getElementById('audit-chain-badge');
+    const countEl = document.getElementById('audit-total-count');
+    const tbody = document.getElementById('audit-entries-tbody');
+    tbody.innerHTML = '<tr><td colspan="8" class="empty-state">加载中…</td></tr>';
+
+    try {
+      const resp = await fetch(API_BASE + '/api/audit');
+      const data = await resp.json();
+
+      if (data.chainValid) {
+        badge.className = 'status-badge audit-valid';
+        badge.textContent = '完整性校验通过';
+      } else {
+        badge.className = 'status-badge audit-tampered';
+        badge.textContent = `检测到篡改 (索引 #${data.tamperedIndex})`;
+      }
+      countEl.textContent = (data.totalEntries || 0) + ' entries';
+
+      const entries = data.entries || [];
+      if (!entries.length) {
+        tbody.innerHTML = '<tr><td colspan="8" class="empty-state">暂无审计日志记录</td></tr>';
+        return;
+      }
+      tbody.innerHTML = entries.map(e => `
+        <tr${!data.chainValid && e.index === data.tamperedIndex ? ' class="row-failed"' : ''}>
+          <td>${e.index}</td>
+          <td class="chunk-stat">${escHtml(e.timestamp)}</td>
+          <td><span class="fec-badge fec-raptorq">${escHtml(e.event)}</span></td>
+          <td>${e.fdtId != null ? e.fdtId : '—'}</td>
+          <td>${escHtml(e.fileName || '—')}</td>
+          <td>${escHtml(e.detail || '—')}</td>
+          <td class="md5" title="${escHtml(e.prevHash)}">${escHtml(fmtHashStr(e.prevHash))}</td>
+          <td class="md5" title="${escHtml(e.hash)}">${escHtml(fmtHashStr(e.hash))}</td>
+        </tr>
+      `).join('');
+    } catch (_) {
+      badge.className = 'status-badge audit-tampered';
+      badge.textContent = '获取失败';
+      tbody.innerHTML = '<tr><td colspan="8" class="empty-state">无法获取审计日志</td></tr>';
+    }
+  }
+
+  // Backdrop click closes modals
+  ['calc-modal', 'diag-modal', 'audit-panel'].forEach(id => {
+    document.getElementById(id).addEventListener('click', (e) => {
+      if (e.target.id === id) {
+        e.target.classList.remove('open');
+      }
+    });
+  });
+
+  // ══════════════════════════════════════════════════════════════════
+  //  Sender dest IP & Receiver save-dir
   // ══════════════════════════════════════════════════════════════════
   async function setDestIP() {
     const ip = document.getElementById('dest-ip-input').value.trim();
@@ -1522,9 +2159,6 @@
     }
   }
 
-  // ══════════════════════════════════════════════════════════════════
-  //  Receiver save-dir
-  // ══════════════════════════════════════════════════════════════════
   async function setSaveDir() {
     const dir = document.getElementById('save-dir-input').value.trim();
     if (!dir) return;
@@ -1579,44 +2213,34 @@
   }
 
   // ══════════════════════════════════════════════════════════════════
-  //  Tab switching (auto-only, user cannot switch manually)
+  //  Tab switching
   // ══════════════════════════════════════════════════════════════════
   function switchMode(mode) {
-    console.log('[switchMode] switching to mode:', mode);
-    // 切换显示的区域
     document.querySelectorAll('.mode-section').forEach(s => s.classList.remove('active'));
     const section = document.getElementById('section-' + mode);
-    if (section) {
-      section.classList.add('active');
-      console.log('[switchMode] activated section:', 'section-' + mode);
-    } else {
-      console.error('[switchMode] section not found:', 'section-' + mode);
-    }
+    if (section) section.classList.add('active');
 
-    // 更新选项卡状态：当前 mode 高亮，另一个禁用变灰
     document.querySelectorAll('.mode-tab').forEach(t => {
       t.classList.remove('active');
       t.setAttribute('aria-selected', 'false');
       t.disabled = true;
     });
     const activeTab = document.querySelector('.mode-tab.tab-' + mode);
-    console.log('[switchMode] activeTab selector:', '.mode-tab.tab-' + mode, 'found:', activeTab);
     if (activeTab) {
       activeTab.classList.add('active');
       activeTab.setAttribute('aria-selected', 'true');
       activeTab.disabled = false;
     }
 
-    // lucide.createIcons() - offline fallback
-    try { if (typeof lucide !== 'undefined') lucide.createIcons(); } catch (_) {}
+    try { if (window.lucide && window.lucide.createIcons) window.lucide.createIcons(); } catch (_) {}
   }
 
   // ══════════════════════════════════════════════════════════════════
   //  Bootstrap
   // ══════════════════════════════════════════════════════════════════
-  lucide.createIcons();
-  renderAll();   // show empty-state placeholders immediately
-  init();        // kick off API calls + WebSocket
+  try { if (window.lucide && window.lucide.createIcons) window.lucide.createIcons(); } catch (_) {}
+  renderAll();
+  init();
 </script>
 </body>
 </html>

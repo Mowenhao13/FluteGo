@@ -8,16 +8,24 @@ import (
 // TransferRecord is the unified transfer state snapshot sent to the frontend
 // via REST and WebSocket.
 type TransferRecord struct {
-	FdtID     uint8   `json:"fdtId"`
-	Role      string  `json:"role"`      // "sender" | "receiver"
-	FileName  string  `json:"fileName"`
-	FileSize  int64   `json:"fileSize"`
-	BytesDone int64   `json:"bytesDone"`
-	Progress  float64 `json:"progress"`  // 0.0–1.0
-	SpeedMbps float64 `json:"speedMbps"` // average speed in Mbps
-	FECType   string  `json:"fecType"`   // "NoCode"|"RaptorQ"|"ReedSolomon"
-	MD5       string  `json:"md5"`
-	Status    string  `json:"status"` // "pending"|"transferring"|"completed"|"failed"
+	FdtID           uint8   `json:"fdtId"`
+	Role            string  `json:"role"`      // "sender" | "receiver"
+	FileName        string  `json:"fileName"`
+	FileSize        int64   `json:"fileSize"`
+	BytesDone       int64   `json:"bytesDone"`
+	Progress        float64 `json:"progress"`  // 0.0–1.0
+	SpeedMbps       float64 `json:"speedMbps"` // average speed in Mbps
+	FECType         string  `json:"fecType"`   // "NoCode"|"RaptorQ"
+	MD5             string  `json:"md5"`
+	Status          string  `json:"status"`          // "pending"|"transferring"|"completed"|"failed"
+	Priority        string  `json:"priority"`        // "high"|"medium"|"low"
+	Encrypted       bool    `json:"encrypted"`       // SM4 encrypted flag
+	SM3             string  `json:"sm3"`             // SM3 digest hex
+	SigVerified     string  `json:"sigVerified"`     // "none"|"verified"|"failed"
+	ChunksDone      uint32  `json:"chunksDone"`      // completed chunks count
+	ChunksTotal     uint32  `json:"chunksTotal"`     // total chunks count
+	ChunksRecovered uint32  `json:"chunksRecovered"` // chunks recovered via FEC repair
+	LastPacketTime  string  `json:"lastPacketTime"`  // timestamp of last received/sent packet
 }
 
 // StateStore maintains in-memory snapshots of all active transfers and
@@ -44,21 +52,56 @@ func newStateStore(hub *Hub) *StateStore {
 // RegisterFile registers a file at the start of a transfer.
 func (s *StateStore) RegisterFile(role string, fdtID uint8, fileName string,
 	fileSize int64, fecType, md5 string) {
-	s.mu.Lock()
-	s.records[fdtID] = &TransferRecord{
-		FdtID:    fdtID,
-		Role:     role,
-		FileName: fileName,
-		FileSize: fileSize,
-		FECType:  fecType,
-		MD5:      md5,
-		Status:   "pending",
+	s.RegisterFileEx(TransferRecord{
+		FdtID:       fdtID,
+		Role:        role,
+		FileName:    fileName,
+		FileSize:    fileSize,
+		FECType:     fecType,
+		MD5:         md5,
+		Status:      "pending",
+		Priority:    "medium",
+		SigVerified: "none",
+	})
+}
+
+// RegisterFileEx registers a file with extended transfer metadata and broadcasts the record.
+func (s *StateStore) RegisterFileEx(rec TransferRecord) {
+	if rec.Status == "" {
+		rec.Status = "pending"
 	}
-	s.startTime[fdtID] = time.Now()
-	rec := *s.records[fdtID]
+	if rec.Priority == "" {
+		rec.Priority = "medium"
+	}
+	if rec.SigVerified == "" {
+		rec.SigVerified = "none"
+	}
+	s.mu.Lock()
+	copyRec := rec
+	s.records[rec.FdtID] = &copyRec
+	s.startTime[rec.FdtID] = time.Now()
+	snapshot := *s.records[rec.FdtID]
 	s.mu.Unlock()
 
-	s.broadcastUpdate(rec)
+	s.broadcastUpdate(snapshot)
+}
+
+// UpdateRecord atomically mutates the TransferRecord for fdtID (if present) and broadcasts the update.
+func (s *StateStore) UpdateRecord(fdtID uint8, fn func(*TransferRecord)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	rec, ok := s.records[fdtID]
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	fn(rec)
+	snapshot := *rec
+	s.mu.Unlock()
+
+	s.broadcastUpdate(snapshot)
 }
 
 // SenderProgressAdapter returns an onProgress func(int64) callback suitable
@@ -150,6 +193,7 @@ func (s *StateStore) UpdateFromReceiverReport(fdtID uint8, received, total int64
 		if _, hasData := s.dataStartTime[fdtID]; !hasData {
 			s.dataStartTime[fdtID] = now
 		}
+		rec.LastPacketTime = now.Format(time.RFC3339)
 	}
 	// 计算平均速率：以 payload 字节为基准，使用 dataStartTime（回退到 startTime）
 	rateStart, ok := s.dataStartTime[fdtID]
