@@ -21,7 +21,7 @@ import (
 // # 字段
 //
 //   - `FECEncodingID`: `uint8`
-//     前向纠错编码算法的标识符。例如：0 表示无编码，1 表示 RaptorQ，2 表示 Reed-Solomon。
+//     前向纠错编码算法的标识符。例如：0 表示无编码，1 表示 RaptorQ。
 //
 //   - `FECInstanceID`: `uint16`
 //     编码算法的具体实例标识符，用于区分同一算法的不同配置或版本。
@@ -33,22 +33,17 @@ import (
 //     符号大小（字节）。编码符号是 FEC 方案生成的最小数据单元。
 //     它是 ALC/LCT 数据包的有效载荷大小。
 //
-//   - `DataShards`: `uint8`
-//     数据分片数量。仅用于 Reed-Solomon 编码，表示原始数据被切分的份数。
-//
-//   - `ParityShards`: `uint8`
-//     校验分片数量。仅用于 Reed-Solomon 编码，表示生成的冗余校验份数。
-//
 // # 参考
 //
-//	RFC 5052 (RaptorQ), RFC 5510 (Reed-Solomon)
+//	RFC 5052 (RaptorQ)
 type Oti struct {
 	FECEncodingID    uint8
 	FECInstanceID    uint16
 	MaximumChunkSize uint32
 	SymbolSize       uint16
-	DataShards       uint8
-	ParityShards     uint8
+	// Legacy fields kept for cross-package compatibility until caller cleanup.
+	DataShards   uint8
+	ParityShards uint8
 }
 
 // NewNoCode 创建并返回一个不使用 FEC 编码（No-Code）的 `Oti` 实例。
@@ -116,43 +111,5 @@ func NewRaptorQ(SymbolSize uint16) Oti {
 		FECInstanceID:    1,
 		SymbolSize:       SymbolSize,
 		MaximumChunkSize: uint32(constant.MaxRaptorQChunkSize),
-	}
-}
-
-// NewReedSolomon 创建并返回一个使用 Reed-Solomon FEC 方案的 `Oti` 实例。
-//
-// # 参数
-//
-//   - `dataShards`: `uint8`
-//     数据分片数量。
-//
-//   - `parityShards`: `uint8`
-//     校验分片数量。
-//
-// # 返回值
-//
-//	返回一个配置为 Reed-Solomon 编码模式的 `Oti` 结构体实例。
-//
-// # 默认值
-//
-//   - `FECEncodingID`: 2 (Reed-Solomon)
-//   - `FECInstanceID`: 2
-//   - `SymbolSize`: `constant.MaxPacketSize`
-//
-// # 示例
-//
-// ```go
-// import "FluteGo/pkg/oti"
-//
-// // 创建一个 10 个数据分片，4 个校验分片的 Reed-Solomon OTI
-// rsOti := oti.NewReedSolomon(10, 4)
-// ```
-func NewReedSolomon(dataShards, parityShards uint8) Oti {
-	return Oti{
-		FECEncodingID: 2,
-		FECInstanceID: 2,
-		DataShards:    dataShards,
-		ParityShards:  parityShards,
-		SymbolSize:    uint16(constant.MAX_PACKET_SIZE),
 	}
 }

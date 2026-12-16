@@ -48,7 +48,6 @@ type DecoderType uint8
 const (
 	DecoderNoCode DecoderType = iota
 	DecoderRaptorQ
-	DecoderReedSolomon
 )
 
 type DecoderConfig struct {
@@ -56,12 +55,12 @@ type DecoderConfig struct {
 	FileSize        uint64
 	ChunkSize       uint32  // 每个 source block 包含的最大 symbol 数量
 	SymbolSize      uint16  // 符号大小（RaptorQ/NoCode）
-	DataShards      uint16  // 数据分片数（ReedSolomon）
-	ParityShards    uint16  // 校验分片数（ReedSolomon）
+	DataShards      uint16  // Legacy field kept for cross-package compatibility
+	ParityShards    uint16  // Legacy field kept for cross-package compatibility
 	RedundancyRatio float64 // 冗余比例
 	MaxPacketSize   uint16  // 最大数据包大小
-	FName           string  // 中间分片文件路径（RS）或最终输出路径（其他）
-	OutputPath      string  // 最终输出文件路径（仅用于 RS，优先于 FName）
+	FName           string  // 最终输出路径
+	OutputPath      string  // 最终输出文件路径（兼容保留）
 }
 
 // ChunkInfo chunk基本信息
@@ -73,7 +72,7 @@ type ChunkInfo struct {
 	LastUsed time.Time
 }
 
-// BaseDecoder 所有具体解码器(RS, RaptorQ, NoCode)必须实现的接口
+// BaseDecoder 所有具体解码器(RaptorQ, NoCode)必须实现的接口
 type BaseDecoder interface {
 	// AddSymbol 向解码器添加一个接收到的符号
 	// chunkIdx: 块索引
@@ -103,17 +102,11 @@ type BaseDecoder interface {
 // # 错误
 //
 //   - 配置参数不合法时可能返回特定错误。
-//   - 初始化底层解码器（RaptorQ/RS/NoCode）失败时会返回对应错误。
+//   - 初始化底层解码器（RaptorQ/NoCode）失败时会返回对应错误。
 func NewDecoder(config DecoderConfig, output OutputHandler) (BaseDecoder, error) {
 	switch config.Type {
 	case DecoderRaptorQ:
 		dec, err := NewRqDecoder(config, output)
-		if err != nil {
-			return nil, err
-		}
-		return dec, nil
-	case DecoderReedSolomon:
-		dec, err := NewRsDecoder(config, output)
 		if err != nil {
 			return nil, err
 		}
