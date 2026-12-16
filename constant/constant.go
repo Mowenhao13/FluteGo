@@ -32,22 +32,6 @@ const (
 	MulticastTTL  = 2
 )
 
-const (
-	RsWithSSE2                   = true
-	RsWithSSSE3                  = true
-	RsWithAVX2                   = true
-	RsWithAVX512                 = true
-	RsWithAVXGFNI                = true
-	RsWithGFNI                   = true
-	RsWithConcurrentStreamReads  = true
-	RsWithConcurrentStreamWrites = true
-	RsWithConcurrentStreams      = true
-	RsWithInversionCache         = true
-
-	RsTmpSendOutDir = "../tmp/rs_send/"
-	RsTmpRecvInDir  = "../tmp/rs_recv/"
-)
-
 // system param
 const (
 	ReceiverWorkers = 5

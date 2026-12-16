@@ -46,15 +46,13 @@ type DataProvider func(chunkIdx uint32) ([]byte, int, error)
 //
 // 编码器类型：
 //
-//	EncoderNoCode      - 无编码，直接传输原始数据
-//	EncoderRaptorQ     - RaptorQ编码
-//	EncoderReedSolomon - Reed-Solomon编码
+//	EncoderNoCode  - 无编码，直接传输原始数据
+//	EncoderRaptorQ - RaptorQ编码
 type EncoderType uint8
 
 const (
 	EncoderNoCode EncoderType = iota
 	EncoderRaptorQ
-	EncoderReedSolomon
 )
 
 // EncoderConfig 编码器配置
@@ -78,8 +76,8 @@ type EncoderConfig struct {
 	Type            EncoderType
 	ChunkSize       uint32  // 每个 source block 包含的最大 symbol 数量
 	SymbolSize      uint16  // 符号大小
-	DataShards      uint16  // 数据分片数（ReedSolomon）
-	ParityShards    uint16  // 校验分片数（ReedSolomon）
+	DataShards      uint16  // Legacy field kept for cross-package compatibility
+	ParityShards    uint16  // Legacy field kept for cross-package compatibility
 	RedundancyRatio float64 // 冗余比例
 	MaxPacketSize   uint16  // 最大数据包大小
 	FileSize        uint64
@@ -111,7 +109,7 @@ type ChunkInfo struct {
 // BaseEncoder 编码器基础接口
 // 功能说明：
 //
-//	所有具体编码器（RS, RaptorQ, NoCode）必须实现的接口
+//	所有具体编码器（RaptorQ, NoCode）必须实现的接口
 //
 // 核心方法：
 //
@@ -202,17 +200,11 @@ func NewChunkSendCallback(ctx context.Context, handler func(chunkIdx uint32, sym
 // # 错误
 //
 //   - 参数值不合理时会返回特定错误。
-//   - 初始化底层编码器（RaptorQ/RS/NoCode）失败时也会原样透传。
+//   - 初始化底层编码器（RaptorQ/NoCode）失败时也会原样透传。
 func NewEncoder(config EncoderConfig) (BaseEncoder, error) {
 	switch config.Type {
 	case EncoderRaptorQ:
 		enc, err := NewRqEncoder(config)
-		if err != nil {
-			return nil, err
-		}
-		return enc, nil
-	case EncoderReedSolomon:
-		enc, err := NewRsEncoder(config)
 		if err != nil {
 			return nil, err
 		}
