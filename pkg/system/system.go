@@ -9,20 +9,27 @@ package system
 
 import (
 	"FluteGo/constant"
+	"FluteGo/pkg/audit"
+	flutecrypto "FluteGo/pkg/crypto"
 	"FluteGo/pkg/errs"
 	"FluteGo/pkg/filedesc"
 	meta "FluteGo/pkg/meta"
 	"FluteGo/pkg/oti"
 	"FluteGo/pkg/pool"
 	receiver "FluteGo/pkg/receiver"
+	"FluteGo/pkg/ringbuf"
+	"FluteGo/pkg/scheduler"
 	"FluteGo/pkg/sock"
 	"context"
+	"crypto/ecdsa"
+	"encoding/hex"
 	"fmt"
 	"log"
-	"os"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // ReceiverSystem 接收端系统
@@ -43,17 +50,32 @@ type ReceiverSystem struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	metaChan        chan *meta.MetaPkt
+	metaCloseOnce   sync.Once
 	errChans        errs.ErrorChannels
-	workerPool      chan struct{}
+	dynPool         *scheduler.DynamicPool
 	wg              sync.WaitGroup
 	activeReceivers int32
 	maxWorkers      int32
 	enableMd5       bool
 	recvPool        *pool.ConnPool
 	metaConn        *sock.MsSocket
-	fileDataConn    *sock.MsSocket // 共享的文件数据连接（BASE_FILE_PORT=3400），所有文件数据包共用
+	fileDataConn    *sock.MsSocket // 共享的统一端口连接（BASE_FILE_PORT=3400），同时承载 FDT(TOI=0) 与文件数据(TOI>0)
 	targets         sync.Map
 	curReceived     sync.Map
+
+	// 国密可信配置与链式审计日志
+	secMu         sync.RWMutex
+	sm4Cipher     *flutecrypto.SymbolCipher
+	sm4Enabled    bool
+	sm4KeyMask    string
+	sm2PubKey     *ecdsa.PublicKey
+	sm2PubHex     string
+	sm2VerifyMode string // "off" | "optional" | "strict"
+	AuditLogger   *audit.Logger
+
+	// 逐块接收与历史诊断快照
+	diagMu      sync.RWMutex
+	diagHistory map[uint8]FileDiagnostics
 
 	// 单端口架构下活跃的 Receiver 映射（fdtID -> *receiver.Receiver）
 	activeReceiverMap sync.Map
@@ -78,7 +100,28 @@ type ReceiverSystem struct {
 
 	// OnMetaReceived is an optional callback invoked once per unique FdtID when
 	// a MetaPkt is accepted. Set this before calling StartMetaProgram.
-	OnMetaReceived func(fdtID uint8, fileName string, fileSize int64, fecType, md5 string)
+	OnMetaReceived   func(fdtID uint8, fileName string, fileSize int64, fecType, md5 string)
+	OnMetaReceivedEx func(pkt *meta.MetaPkt, fecType string)
+	OnFileCompleted  func(diag FileDiagnostics)
+}
+
+// FileDiagnostics 保存单个接收任务的逐块与可信验证诊断快照。
+type FileDiagnostics struct {
+	FdtID           uint8
+	FileName        string
+	Status          string
+	ChunksDone      uint32
+	ChunksTotal     uint32
+	ChunksRecovered uint32
+	LastPacketTime  string
+	SigVerified     string
+	ExpectedSM3     string
+	ActualSM3       string
+	SM3Verified     bool
+	Encrypted       bool
+	Priority        string
+	Stats           receiver.TransferStats
+	Chunks          []audit.ChunkDiag
 }
 
 // FileReporter 文件报告器
@@ -176,15 +219,27 @@ func InitReceiverSystemWithMulticast(maxWorkers int32, destIP string, saveDir st
 	// 创建可取消的上下文
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// 初始化系统实例
+	// 初始化系统实例（使用 agilePool/v2 动态调度接收工作协程）
+	dynPool := scheduler.NewDynamicPool(scheduler.DynamicPoolConfig{
+		PoolOptions: scheduler.PoolOptions{
+			MaxWorkers:        int64(maxWorkers),
+			TaskQueueSize:     64,
+			WarmIdleWorkers:   -1,
+			UseBacklogScaling: true,
+			CleanPeriod:       500 * time.Millisecond,
+		},
+	})
+
 	s := &ReceiverSystem{
-		ctx:        ctx,
-		cancel:     cancel,
-		metaChan:   make(chan *meta.MetaPkt, 20),
-		errChans:   errs.InitErrorChannels(),
-		workerPool: make(chan struct{}, maxWorkers),
-		maxWorkers: maxWorkers,
-		enableMd5:  enableMd5,
+		ctx:           ctx,
+		cancel:        cancel,
+		metaChan:      make(chan *meta.MetaPkt, 20),
+		errChans:      errs.InitErrorChannels(),
+		dynPool:       dynPool,
+		maxWorkers:    maxWorkers,
+		enableMd5:     enableMd5,
+		sm2VerifyMode: "optional",
+		diagHistory:   make(map[uint8]FileDiagnostics),
 		FileReporter: FileReporter{
 			ReportChan: make(chan FileReport, 100),
 			FileChans:  make(map[uint8]chan FileReport),
@@ -435,9 +490,139 @@ func (s *ReceiverSystem) unregisterReceiver(fdtID uint8) {
 	s.activeReceiverMap.Delete(fdtID)
 }
 
+// ConfigureSecurity 配置接收端的国密 SM4 解密密钥与 SM2 验签公钥/模式。
+func (s *ReceiverSystem) ConfigureSecurity(sm4Enabled bool, sm4KeyHex string, sm2PubHex string, verifyMode string) error {
+	var cipher *flutecrypto.SymbolCipher
+	var keyMask string
+	if sm4KeyHex != "" {
+		c, err := flutecrypto.NewSymbolCipherHex(sm4KeyHex)
+		if err != nil {
+			return fmt.Errorf("invalid SM4 key: %w", err)
+		}
+		cipher = c
+		if len(sm4KeyHex) >= 8 {
+			keyMask = sm4KeyHex[:4] + "****" + sm4KeyHex[len(sm4KeyHex)-4:]
+		} else {
+			keyMask = "****"
+		}
+	}
+
+	var pub *ecdsa.PublicKey
+	if sm2PubHex != "" {
+		p, err := flutecrypto.ParseSM2PublicKeyHex(sm2PubHex)
+		if err != nil {
+			return fmt.Errorf("invalid SM2 public key: %w", err)
+		}
+		pub = p
+	}
+
+	if verifyMode == "" {
+		verifyMode = "optional"
+	}
+
+	s.secMu.Lock()
+	s.sm4Enabled = sm4Enabled
+	if cipher != nil {
+		s.sm4Cipher = cipher
+		s.sm4KeyMask = keyMask
+	} else if !sm4Enabled {
+		s.sm4Cipher = nil
+	}
+	if pub != nil {
+		s.sm2PubKey = pub
+		s.sm2PubHex = sm2PubHex
+	}
+	s.sm2VerifyMode = verifyMode
+	s.secMu.Unlock()
+	return nil
+}
+
+// GetSecurityStatus 返回当前接收端的脱敏安全配置状态。
+func (s *ReceiverSystem) GetSecurityStatus() (sm4Enabled bool, sm4KeyMask string, sm4KeySet bool, verifyMode string, sm2PubHex string) {
+	s.secMu.RLock()
+	defer s.secMu.RUnlock()
+	return s.sm4Enabled, s.sm4KeyMask, s.sm4Cipher != nil, s.sm2VerifyMode, s.sm2PubHex
+}
+
+// SetAuditLogger 设置接收端链式审计日志记录器。
+func (s *ReceiverSystem) SetAuditLogger(l *audit.Logger) {
+	s.AuditLogger = l
+}
+
+// GetDiagnostics 返回活跃或已完成接收任务的逐块诊断信息。
+func (s *ReceiverSystem) GetDiagnostics(fdtID *uint8) []FileDiagnostics {
+	resultMap := make(map[uint8]FileDiagnostics)
+
+	s.diagMu.RLock()
+	for k, v := range s.diagHistory {
+		if fdtID == nil || *fdtID == k {
+			resultMap[k] = v
+		}
+	}
+	s.diagMu.RUnlock()
+
+	// 活跃接收器实时状态覆盖历史快照
+	s.activeReceiverMap.Range(func(key, value interface{}) bool {
+		id := key.(uint8)
+		if fdtID != nil && *fdtID != id {
+			return true
+		}
+		recv := value.(*receiver.Receiver)
+		done, total, recov := recv.GetChunkSummary()
+		expSM3, actSM3, sm3OK, sigVer, enc, prio := recv.GetVerificationResult()
+		lastPkt := recv.GetLastPacketTime()
+		lastStr := ""
+		if !lastPkt.IsZero() {
+			lastStr = lastPkt.Format(time.RFC3339Nano)
+		}
+		stats := recv.CollectStats("receiving")
+		resultMap[id] = FileDiagnostics{
+			FdtID:           id,
+			FileName:        stats.FileName,
+			Status:          "transferring",
+			ChunksDone:      done,
+			ChunksTotal:     total,
+			ChunksRecovered: recov,
+			LastPacketTime:  lastStr,
+			SigVerified:     sigVer,
+			ExpectedSM3:     expSM3,
+			ActualSM3:       actSM3,
+			SM3Verified:     sm3OK,
+			Encrypted:       enc,
+			Priority:        prio,
+			Stats:           stats,
+			Chunks:          recv.GetChunkDiagnostics(),
+		}
+		return true
+	})
+
+	out := make([]FileDiagnostics, 0, len(resultMap))
+	for _, v := range resultMap {
+		out = append(out, v)
+	}
+	return out
+}
+
+// Shutdown 优雅关闭接收端系统及动态协程池。
+func (s *ReceiverSystem) Shutdown() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.fileDataConn != nil && s.fileDataConn.Socket != nil {
+		s.fileDataConn.Socket.Close()
+	}
+	s.wg.Wait()
+	if s.dynPool != nil {
+		s.dynPool.Close()
+	}
+	if s.AuditLogger != nil {
+		_ = s.AuditLogger.Close()
+	}
+}
+
 // dispatchFilePacket 根据 TOI 将文件数据包分发给对应的 Receiver。
-// pool 非 nil 时表示 data 来自 sync.Pool，处理完后（或入队失败时）自动归还。
-func (s *ReceiverSystem) dispatchFilePacket(ctx context.Context, toi uint32, data []byte, pool *sync.Pool) {
+// pool 非 nil 时表示 data 来自 RingBuffer 缓冲池，处理完后（或入队失败时）自动归还。
+func (s *ReceiverSystem) dispatchFilePacket(ctx context.Context, toi uint32, data []byte, pool *ringbuf.ByteRingPool) {
 	fdtID := uint8(toi)
 	if recvVal, ok := s.activeReceiverMap.Load(fdtID); ok {
 		recv := recvVal.(*receiver.Receiver)
@@ -463,137 +648,104 @@ func (s *ReceiverSystem) dispatchFilePacket(ctx context.Context, toi uint32, dat
 	}
 }
 
-// StartMetaProgram 启动元数据接收程序（RFC 6726 统一端口架构）
-// 功能说明：
-//
-//	在统一端口接收 FDT XML（TOI=0）和文件数据（TOI>0）
-//
-// 核心流程：
-//  1. 初始化文件连接（统一端口）
-//  2. 循环读取UDP数据报
-//  3. 解析 LCT 头部
-//  4. 根据 TOI 路由：TOI=0 是 FDT XML，TOI>0 是文件数据
-//
-// 网络处理：
-//
-//	支持优雅关闭，检测连接关闭错误
-//
-// 错误处理：
-//
-//	初始化失败时报告致命错误
+// StartMetaProgram 启动元数据接收生命周期（RFC 6726 统一端口架构）
+// 在统一端口（BASE_FILE_PORT=3400）中，FDT XML（TOI=0）与文件数据（TOI>0）均由
+// startFileDataListener 统一接收并按 TOI 路由，不再单独占用 3399 端口。
 func (s *ReceiverSystem) StartMetaProgram() {
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		defer close(s.metaChan)
+	log.Printf("[MetaReceiver] Unified port %d enabled (FDT XML TOI=0 and file data TOI>0 share port %d)",
+		constant.BASE_FILE_PORT, constant.BASE_FILE_PORT)
+}
 
-		// 创建元数据连接（META_PORT = 3399）— 仅用于接收 FDT XML
-		metaPort := constant.META_PORT
-		metaConns, metaErr := s.recvPool.CreateFileConn(0, 1, metaPort)
-		if err := firstErr(metaErr); err != nil || len(metaConns) == 0 {
-			errMsg := fmt.Errorf("failed to create meta connection on port %d: %v", metaPort, firstErr(metaErr))
-			s.reportError(s.ctx, uint8(errs.LevelFatal), errMsg, 0)
-			return
-		}
-		metaConn := metaConns[0]
-		s.metaConn = metaConn
-		log.Printf("[MetaReceiver] Meta receiver listening for FDT XML on port %d", metaPort)
+func (s *ReceiverSystem) handleFDTPacket(fdtXML []byte) {
+	fdt, err := meta.DeserializeFDT(fdtXML)
+	if err != nil {
+		log.Printf("[MetaReceiver] Failed to deserialize FDT XML: %v", err)
+		return
+	}
 
-		// 元数据读取循环 — 只收 FDT，独立简单读取，不与其他数据争抢
-		metaBuf := make([]byte, constant.META_BUF)
-		for {
-			select {
-			case <-s.ctx.Done():
-				return
-			default:
+	// SM2 批次签名验签
+	s.secMu.RLock()
+	pubKey := s.sm2PubKey
+	verifyMode := s.sm2VerifyMode
+	s.secMu.RUnlock()
+
+	sigStatus := "none"
+	if verifyMode != "off" {
+		if fdt.BatchSignature != "" {
+			payload, payloadErr := fdt.CanonicalSigningPayload()
+			sigBytes, hexErr := hex.DecodeString(fdt.BatchSignature)
+			verifyKey := pubKey
+			if verifyKey == nil && verifyMode == "optional" && fdt.SignerPublicKey != "" {
+				verifyKey, _ = flutecrypto.ParseSM2PublicKeyHex(fdt.SignerPublicKey)
 			}
+			if payloadErr == nil && hexErr == nil && verifyKey != nil && flutecrypto.VerifyBatch(verifyKey, payload, sigBytes) {
+				sigStatus = "verified"
+			} else {
+				sigStatus = "failed"
+				log.Printf("[MetaReceiver] SM2 signature verification FAILED for FdtID=%d", fdt.FdtID)
+			}
+		} else if verifyMode == "strict" {
+			sigStatus = "failed"
+			log.Printf("[MetaReceiver] Missing SM2 signature in strict mode for FdtID=%d", fdt.FdtID)
+		}
+	}
 
-			bytesRecvd, err := metaConn.Socket.ReadFromUDP(metaBuf)
-			if err != nil {
+	log.Printf("[MetaReceiver] Parsed FDT: FdtID=%d, Version=%d, Files=%d, SigStatus=%s",
+		fdt.FdtID, fdt.Version, len(fdt.Files), sigStatus)
+
+	for _, file := range fdt.Files {
+		prio := file.Priority
+		if prio == "" {
+			prio = "medium"
+		}
+		mt := &meta.MetaPkt{
+			File: &filedesc.FileDesc{
+				FdtID:           uint8(fdt.FdtID),
+				TOI:             file.TOI,
+				Name:            file.ContentLocation,
+				TransferLen:     file.TransferLength,
+				ContentLength:   file.ContentLength,
+				ContentType:     file.ContentType,
+				ContentEncoding: file.ContentEncoding,
+				Md5:             file.ContentMD5,
+				SM3:             file.ContentSM3,
+				Encrypted:       file.Encrypted,
+				Priority:        prio,
+				SigVerified:     sigStatus,
+				FileETag:        file.FileETag,
+			},
+			Oti: oti.Oti{
+				FECEncodingID:    fdt.FECOTIFECEncodingID,
+				SymbolSize:       fdt.FECOTIEncodingSymbolLength,
+				MaximumChunkSize: fdt.FECOTIMaxSourceBlockLength,
+			},
+			TotalFiles: uint16(len(fdt.Files)),
+		}
+
+		if file.FECOTIFECEncodingID != 0 {
+			mt.Oti.FECEncodingID = file.FECOTIFECEncodingID
+		}
+		if file.FECOTIEncodingSymbolLength != 0 {
+			mt.Oti.SymbolSize = file.FECOTIEncodingSymbolLength
+		}
+		if file.FECOTIMaxSourceBlockLength != 0 {
+			mt.Oti.MaximumChunkSize = file.FECOTIMaxSourceBlockLength
+		}
+
+		log.Printf("[MetaReceiver] Processing file: %s (FdtID: %d, TOI: %d, SymbolSize: %d, ChunkSize: %d, Encrypted: %v, Priority: %s)",
+			mt.File.Name, mt.File.FdtID, file.TOI, mt.Oti.SymbolSize, mt.Oti.MaximumChunkSize, mt.File.Encrypted, mt.File.Priority)
+
+		select {
+		case s.metaChan <- mt:
+		default:
+			go func(mtPkt *meta.MetaPkt) {
 				select {
+				case s.metaChan <- mtPkt:
 				case <-s.ctx.Done():
-					return
-				default:
 				}
-				if opErr, ok := err.(*net.OpError); ok && opErr.Err.Error() == "use of closed network connection" {
-					return
-				}
-				continue
-			}
-			if bytesRecvd == 0 {
-				continue
-			}
-
-			data := make([]byte, bytesRecvd)
-			copy(data, metaBuf[:bytesRecvd])
-
-			if len(data) < meta.LCTHeaderLength {
-				continue
-			}
-
-			var lctHeader meta.LCTHeader
-			if lctHeader.Decode(data[:meta.LCTHeaderLength]) != nil {
-				continue
-			}
-			if lctHeader.TOI != meta.TOIFDT {
-				continue
-			}
-
-			fdtXML := data[meta.LCTHeaderLength:]
-			fdt, err := meta.DeserializeFDT(fdtXML)
-			if err != nil {
-				log.Printf("[MetaReceiver] Failed to deserialize FDT XML: %v", err)
-				continue
-			}
-
-			log.Printf("[MetaReceiver] Parsed FDT: FdtID=%d, Files=%d", fdt.FdtID, len(fdt.Files))
-
-			for _, file := range fdt.Files {
-				mt := &meta.MetaPkt{
-					File: &filedesc.FileDesc{
-						FdtID:           uint8(fdt.FdtID),
-						Name:            file.ContentLocation,
-						TransferLen:     file.TransferLength,
-						ContentLength:   file.ContentLength,
-						ContentType:     file.ContentType,
-						ContentEncoding: file.ContentEncoding,
-						Md5:             file.ContentMD5,
-						FileETag:        file.FileETag,
-					},
-					Oti: oti.Oti{
-						FECEncodingID:        fdt.FECOTIFECEncodingID,
-						SymbolSize:           fdt.FECOTIEncodingSymbolLength,
-						MaximumChunkSize:     fdt.FECOTIMaxSourceBlockLength,
-					},
-					TotalFiles: uint16(len(fdt.Files)),
-				}
-
-				if file.FECOTIFECEncodingID != 0 {
-					mt.Oti.FECEncodingID = file.FECOTIFECEncodingID
-				}
-				if file.FECOTIEncodingSymbolLength != 0 {
-					mt.Oti.SymbolSize = file.FECOTIEncodingSymbolLength
-				}
-				if file.FECOTIMaxSourceBlockLength != 0 {
-					mt.Oti.MaximumChunkSize = file.FECOTIMaxSourceBlockLength
-				}
-
-				log.Printf("[MetaReceiver] Processing file: %s (FdtID: %d, TOI: %d, SymbolSize: %d, ChunkSize: %d)",
-					mt.File.Name, mt.File.FdtID, file.TOI, mt.Oti.SymbolSize, mt.Oti.MaximumChunkSize)
-
-				select {
-				case s.metaChan <- mt:
-				default:
-					go func(mtPkt *meta.MetaPkt) {
-						select {
-						case s.metaChan <- mtPkt:
-						case <-s.ctx.Done():
-						}
-					}(mt)
-				}
-			}
+			}(mt)
 		}
-	}()
+	}
 }
 
 // firstErr 返回 error 切片中的第一个非 nil 值
@@ -604,30 +756,33 @@ func firstErr(errs []error) error {
 		}
 	}
 	return nil
-
 }
 
-// startFileDataListener 启动共享的文件数据监听器（BASE_FILE_PORT=3400）
+// startFileDataListener 启动统一端口监听器（BASE_FILE_PORT=3400）
 //
-// 所有文件数据包（TOI>0）通过此连接统一接收，
-// 解析 LCT 头部后根据 TOI 通过 dispatchFilePacket 分发给对应的 Receiver。
-// 使用 sync.Pool 复用缓冲区，避免每包 make+copy 造成的 GC 压力。
+// 所有 FDT XML（TOI=0）与文件数据包（TOI>0）均通过此连接统一接收：
+//   - TOI == 0: 交给 handleFDTPacket 解析并投递至 metaChan
+//   - TOI > 0: 通过 dispatchFilePacket 分发给对应的 Receiver
+// 使用固定大小预分配 RingBuffer（receiver.PacketPool）复用缓冲区，避免 sync.Pool 开销与 GC 压力。
 func (s *ReceiverSystem) startFileDataListener() {
+	defer s.metaCloseOnce.Do(func() { close(s.metaChan) })
+
 	filePort := constant.BASE_FILE_PORT
 
-	// 创建文件数据连接（BASE_FILE_PORT=3400），自动加入多播组
+	// 创建统一端口连接（BASE_FILE_PORT=3400），自动加入多播组
 	fileConns, connErrs := s.recvPool.CreateFileConn(255, 1, filePort)
 	for _, cerr := range connErrs {
 		if cerr != nil {
-			log.Printf("[FileDataListener] failed to create connection on port %d: %v", filePort, cerr)
+			log.Printf("[UnifiedListener] failed to create connection on port %d: %v", filePort, cerr)
 		}
 	}
 	if len(fileConns) == 0 {
-		log.Printf("[FileDataListener] FATAL: no file data connection created on port %d", filePort)
+		log.Printf("[UnifiedListener] FATAL: no connection created on port %d", filePort)
+		s.reportError(s.ctx, uint8(errs.LevelFatal), fmt.Errorf("failed to bind unified port %d", filePort), 0)
 		return
 	}
 	s.fileDataConn = fileConns[0]
-	log.Printf("[FileDataListener] listening for file data on port %d", filePort)
+	log.Printf("[UnifiedListener] listening for FDT (TOI=0) and file data (TOI>0) on unified port %d", filePort)
 
 	for {
 		select {
@@ -636,8 +791,8 @@ func (s *ReceiverSystem) startFileDataListener() {
 		default:
 		}
 
-		// 从 pool 获取缓冲区，避免每包分配
-		buf := receiver.PacketPool.Get().([]byte)
+		// 从 RingBuffer 池获取缓冲区，避免每包分配
+		buf := receiver.PacketPool.Get()
 
 		bytesRecvd, err := s.fileDataConn.Socket.ReadFromUDP(buf)
 		if err != nil {
@@ -671,18 +826,21 @@ func (s *ReceiverSystem) startFileDataListener() {
 		}
 
 		if lctHeader.TOI == meta.TOIFDT {
-			// TOI=0: FDT XML，由 MetaReceiver 处理，此处跳过
+			// TOI=0: FDT XML，直接在统一端口处理后归还缓冲区
 			atomic.AddUint64(&s.fdtPackets, 1)
+			fdtCopy := make([]byte, bytesRecvd-meta.LCTHeaderLength)
+			copy(fdtCopy, buf[meta.LCTHeaderLength:bytesRecvd])
 			receiver.PacketPool.Put(buf)
+			s.handleFDTPacket(fdtCopy)
 			continue
 		}
 
 		// TOI>0: 文件数据包
 		atomic.AddUint64(&s.fileDataPackets, 1)
 
-		// 直接传递 pool buffer 切片，无需 copy
+		// 直接传递 RingBuffer 切片，无需 copy
 		// dispatchFilePacket → EnqueuePooledPacket → worker 处理完后自动归还
-		s.dispatchFilePacket(s.ctx, lctHeader.TOI, buf[:bytesRecvd], &receiver.PacketPool)
+		s.dispatchFilePacket(s.ctx, lctHeader.TOI, buf[:bytesRecvd], receiver.PacketPool)
 	}
 }
 
@@ -756,7 +914,9 @@ func (s *ReceiverSystem) processMeta(mainCtx context.Context, metaPkt *meta.Meta
 	}
 
 	// Invoke optional meta-received callback (once per unique FdtID).
-	if s.OnMetaReceived != nil {
+	if s.OnMetaReceivedEx != nil {
+		s.OnMetaReceivedEx(metaPkt, fecTypeName(metaPkt.Oti.FECEncodingID))
+	} else if s.OnMetaReceived != nil {
 		s.OnMetaReceived(
 			metaPkt.File.FdtID,
 			metaPkt.File.Name,
@@ -766,26 +926,25 @@ func (s *ReceiverSystem) processMeta(mainCtx context.Context, metaPkt *meta.Meta
 		)
 	}
 
-	// 通过工作池控制并发
-	log.Printf("[processMeta] fdtID=%d: acquiring workerPool slot (%d/%d)", metaPkt.File.FdtID, len(s.workerPool)+1, cap(s.workerPool))
-	s.workerPool <- struct{}{}
-	log.Printf("[processMeta] fdtID=%d: acquired workerPool slot", metaPkt.File.FdtID)
+	// 通过 agilePool 动态协程池调度接收任务
 	s.wg.Add(1)
-	go func(ctx context.Context, task *meta.MetaPkt) {
+	task := metaPkt
+	if err := s.dynPool.SubmitCtx(mainCtx, func() error {
 		defer s.wg.Done()
-		defer func() {
-			<-s.workerPool
-			log.Printf("[processMeta] fdtID=%d: released workerPool slot", task.File.FdtID)
-		}()
 		defer s.targets.Delete(task.File.FdtID) // 传输完成后释放 FDT ID 槽位
 
 		atomic.AddInt32(&s.activeReceivers, 1)
 		defer atomic.AddInt32(&s.activeReceivers, -1)
 
-		log.Printf("[processMeta] goroutine started for fdtID=%d", task.File.FdtID)
-		s.runReceiver(ctx, task)
+		log.Printf("[processMeta] goroutine started via agilePool for fdtID=%d", task.File.FdtID)
+		s.runReceiver(mainCtx, task)
 		log.Printf("[processMeta] goroutine finished for fdtID=%d", task.File.FdtID)
-	}(mainCtx, metaPkt)
+		return nil
+	}); err != nil {
+		s.wg.Done()
+		s.targets.Delete(task.File.FdtID)
+		log.Printf("[processMeta] agilePool submit failed for fdtID=%d: %v", task.File.FdtID, err)
+	}
 }
 
 // fecTypeName maps a FECEncodingID to a human-readable string.
@@ -795,8 +954,6 @@ func fecTypeName(id uint8) string {
 		return "NoCode"
 	case 1:
 		return "RaptorQ"
-	case 2:
-		return "ReedSolomon"
 	default:
 		return "Unknown"
 	}
@@ -888,24 +1045,101 @@ func (s *ReceiverSystem) runReceiver(mainCtx context.Context, task *meta.MetaPkt
 		close(recvReportChan)
 		return
 	}
+
+	// 绑定国密逐符号解密器与安全元数据
+	s.secMu.RLock()
+	cipher := s.sm4Cipher
+	s.secMu.RUnlock()
+	if task.File.Encrypted && cipher != nil {
+		recv.SetSymbolCipher(cipher)
+	} else if task.File.Encrypted && cipher == nil {
+		log.Printf("[runReceiver] WARNING: fdtID=%d is SM4 encrypted but no SM4 key configured on receiver", fdtID)
+	}
+	recv.SetSecurityMeta(task.File.SM3, task.File.SigVerified, task.File.Priority, task.File.Encrypted)
+
 	recv.ShowBasicInfo()
 
 	// 注册到单端口分发器
 	s.registerReceiver(fdtID, recv)
 	defer s.unregisterReceiver(fdtID)
 
-	// 设置完成回调，关闭报告通道
+	// 设置完成回调，记录诊断快照、写入链式审计日志并关闭报告通道
 	recv.OnComplete = func() {
 		actualBytes := recv.GetBytesWritten()
 		if actualBytes <= 0 {
 			actualBytes = int64(task.File.TransferLen)
 		}
-		// 超时时报告失败，而非虚假完成
+		// 超时或 SM3 校验失败时标记状态
 		status := uint8(1) // Completed
+		statusStr := "completed"
+		expSM3, actSM3, sm3OK, sigVer, enc, prio := recv.GetVerificationResult()
 		if recv.IsTimedOut() {
 			status = 2 // Failed
+			statusStr = "timeout"
 			log.Printf("fdtID(%d): transfer timed out, reporting as failed (%d/%d bytes)\n", fdtID, actualBytes, task.File.TransferLen)
+		} else if expSM3 != "" && !sm3OK {
+			status = 2 // Failed
+			statusStr = "integrity_failed"
+			log.Printf("fdtID(%d): SM3 verification FAILED (expected=%s, actual=%s)\n", fdtID, expSM3, actSM3)
 		}
+
+		done, total, recov := recv.GetChunkSummary()
+		lastPkt := recv.GetLastPacketTime()
+		lastPktStr := ""
+		if !lastPkt.IsZero() {
+			lastPktStr = lastPkt.Format(time.RFC3339Nano)
+		}
+		stats := recv.CollectStats(statusStr)
+		chunkDiags := recv.GetChunkDiagnostics()
+
+		diag := FileDiagnostics{
+			FdtID:           fdtID,
+			FileName:        task.File.Name,
+			Status:          statusStr,
+			ChunksDone:      done,
+			ChunksTotal:     total,
+			ChunksRecovered: recov,
+			LastPacketTime:  lastPktStr,
+			SigVerified:     sigVer,
+			ExpectedSM3:     expSM3,
+			ActualSM3:       actSM3,
+			SM3Verified:     sm3OK,
+			Encrypted:       enc,
+			Priority:        prio,
+			Stats:           stats,
+			Chunks:          chunkDiags,
+		}
+		s.diagMu.Lock()
+		s.diagHistory[fdtID] = diag
+		s.diagMu.Unlock()
+
+		if s.AuditLogger != nil {
+			detail := fmt.Sprintf("fec=%s throughput=%.2fMbps sm3Match=%v sig=%s gc=%d maxPause=%dns",
+				stats.FECType, stats.ThroughputMbps, sm3OK, sigVer, stats.GCCount, stats.MaxPauseNs)
+			_, _ = s.AuditLogger.Log(audit.AuditEntry{
+				Role:            "receiver",
+				EventType:       "receive_" + statusStr,
+				FdtID:           fdtID,
+				TOI:             task.File.TOI,
+				FileName:        task.File.Name,
+				FileSize:        task.File.TransferLen,
+				SM3:             actSM3,
+				Encrypted:       enc,
+				SigVerified:     sigVer,
+				Priority:        prio,
+				ChunksTotal:     total,
+				ChunksDone:      done,
+				ChunksRecovered: recov,
+				LastPacketTime:  lastPktStr,
+				ChunkDetails:    chunkDiags,
+				Detail:          detail,
+			})
+		}
+
+		if s.OnFileCompleted != nil {
+			s.OnFileCompleted(diag)
+		}
+
 		// 非阻塞发送完成报告（防止阻塞导致 close(recvReportChan) 不执行）
 		select {
 		case s.FileReporter.ReportChan <- FileReport{
