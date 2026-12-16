@@ -48,27 +48,61 @@ type FDTManager struct {
 	
 	// 更新通道
 	updateChan chan struct{}
-	
+	stopChan   chan struct{}
+
 	// 发送函数
 	sendFDT func(*meta.FDTInstance) error
-	
+
+	// 会话级 FEC-OTI 参数（可选，确保每次增量发布都携带完整 OTI）
+	fecEncodingID uint8
+	symbolSize    uint16
+	maxChunkSize  uint32
+
+	// 可选的 FDT 签名钩子（如 SM2 批次签名）
+	signFDT func(*meta.FDTInstance) error
+
 	// 发布模式
 	publishMode PublishMode
-	
+
 	// 待发布标记（用于 ObjectsBeingTransferred 模式）
 	pendingPublish bool
 }
 
 // NewFDTManager 创建 FDT 管理器
 func NewFDTManager(updateInterval time.Duration, publishMode PublishMode, sendFDT func(*meta.FDTInstance) error) *FDTManager {
+	if updateInterval <= 0 {
+		updateInterval = 5 * time.Second
+	}
 	return &FDTManager{
 		fdtIDCounter:   1,
 		version:        1,
 		updateInterval: updateInterval,
 		updateChan:     make(chan struct{}, 10),
+		stopChan:       make(chan struct{}),
 		sendFDT:        sendFDT,
 		publishMode:    publishMode,
 	}
+}
+
+// SetOTI 设置 FDT 会话级 FEC-OTI 参数。
+func (m *FDTManager) SetOTI(fecEncodingID uint8, symbolSize uint16, maxChunkSize uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.fecEncodingID = fecEncodingID
+	m.symbolSize = symbolSize
+	m.maxChunkSize = maxChunkSize
+	if m.currentFDT != nil {
+		m.currentFDT.FECOTIFECEncodingID = fecEncodingID
+		m.currentFDT.FECOTIEncodingSymbolLength = symbolSize
+		m.currentFDT.FECOTIMaxSourceBlockLength = maxChunkSize
+	}
+}
+
+// SetSigner 设置 FDT 批次签名回调函数。
+func (m *FDTManager) SetSigner(signFn func(*meta.FDTInstance) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.signFDT = signFn
 }
 
 // Start 启动 FDT 管理器
@@ -81,7 +115,7 @@ func (m *FDTManager) Start() {
 // Stop 停止 FDT 管理器
 func (m *FDTManager) Stop() {
 	if atomic.CompareAndSwapInt32(&m.running, 1, 0) {
-		close(m.updateChan)
+		close(m.stopChan)
 	}
 }
 
@@ -92,12 +126,17 @@ func (m *FDTManager) AddFile(file meta.FDTFile) {
 	
 	if m.currentFDT == nil {
 		m.currentFDT = &meta.FDTInstance{
-			XMLNS:    meta.FDTNamespace,
-			Expires:  uint32(time.Now().Add(24 * time.Hour).Unix()),
-			Complete: true,
+			XMLNS:                      meta.FDTNamespace,
+			Expires:                    uint32(time.Now().Add(24 * time.Hour).Unix()),
+			Complete:                   true,
+			FECOTIFECEncodingID:        m.fecEncodingID,
+			FECOTIEncodingSymbolLength: m.symbolSize,
+			FECOTIMaxSourceBlockLength: m.maxChunkSize,
 		}
 	}
-	
+
+	// 若同一 TOI 已存在则先移除再写入，支持增量更新语义
+	m.currentFDT.RemoveFile(file.TOI)
 	m.currentFDT.AddFile(file)
 	
 	// 根据 PublishMode 决定是否立即发布
@@ -164,9 +203,11 @@ func (m *FDTManager) triggerUpdate() {
 func (m *FDTManager) updateLoop() {
 	ticker := time.NewTicker(m.updateInterval)
 	defer ticker.Stop()
-	
+
 	for atomic.LoadInt32(&m.running) == 1 {
 		select {
+		case <-m.stopChan:
+			return
 		case <-ticker.C:
 			m.publishFDT()
 		case <-m.updateChan:
@@ -179,24 +220,32 @@ func (m *FDTManager) updateLoop() {
 func (m *FDTManager) publishFDT() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	
+
 	if m.currentFDT == nil || m.sendFDT == nil {
 		return
 	}
-	
+
 	// 对于 ObjectsBeingTransferred 模式，只在有待发布标记时才发布
 	if m.publishMode == PublishModeObjectsBeingTransferred && !m.pendingPublish {
 		return
 	}
-	
+
 	// 重置待发布标记
 	m.pendingPublish = false
-	
-	// 创建 FDT 副本
+
+	// 创建 FDT 副本（深拷贝文件切片）
 	fdtCopy := *m.currentFDT
+	fdtCopy.Files = make([]meta.FDTFile, len(m.currentFDT.Files))
+	copy(fdtCopy.Files, m.currentFDT.Files)
 	fdtCopy.FdtID = atomic.AddUint32(&m.fdtIDCounter, 1) & 0xFFFFF
 	fdtCopy.Version = atomic.AddUint32(&m.version, 1)
-	
+
+	if m.signFDT != nil {
+		if err := m.signFDT(&fdtCopy); err != nil {
+			return
+		}
+	}
+
 	// 发送 FDT
 	if err := m.sendFDT(&fdtCopy); err != nil {
 		// 记录错误但不中断

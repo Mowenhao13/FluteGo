@@ -9,22 +9,23 @@ package sender
 
 import (
 	"FluteGo/constant"
+	flutecrypto "FluteGo/pkg/crypto"
 	"FluteGo/pkg/encoder"
 	"FluteGo/pkg/meta"
 	pool "FluteGo/pkg/pool"
+	"FluteGo/pkg/ringbuf"
+	"FluteGo/pkg/scheduler"
 	"context"
 	"encoding/csv"
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync/atomic"
 
-	"sync"
 	"time"
 
 	"FluteGo/pkg/sock"
@@ -72,8 +73,72 @@ type Sender struct {
 	onProgress           func(int64)
 	MaxConcurrentSends   int
 	fatalSendErr         int32   // 原子标记：发送遇到致命错误
-	dropRatio  float64 // 随机丢包比例 (0.0-1.0)，0=不丢，0.09=丢9%
+	dropRatio            float64 // 随机丢包比例 (0.0-1.0)，0=不丢，0.09=丢9%
 	CSVEnabled           bool
+	symbolCipher         *flutecrypto.SymbolCipher
+	lastPacketUnixNano   int64
+	rngState             uint64
+	lastPoolStats        ringbuf.Stats
+	lastSchedStats       scheduler.DynamicPoolStats
+	lastGCDelta          SenderGCStats
+}
+
+// SenderGCStats 记录单次发送过程中的 GC 与内存抖动统计。
+type SenderGCStats struct {
+	NumGC        uint32
+	PauseTotalNs uint64
+	MaxPauseNs   uint64
+	HeapAlloc    uint64
+	TotalAlloc   uint64
+	Sys          uint64
+	Duration     time.Duration
+	Throughput   float64
+	Goodput      float64
+}
+
+// SetSymbolCipher 设置可选的 SM4-CTR 逐符号加密器（先 FEC 编码，后加密）。
+func (s *Sender) SetSymbolCipher(c *flutecrypto.SymbolCipher) {
+	s.symbolCipher = c
+}
+
+// LastPacketTime 返回最后一个包成功发送的时间。
+func (s *Sender) LastPacketTime() time.Time {
+	ns := atomic.LoadInt64(&s.lastPacketUnixNano)
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+// PoolStats 返回最近一次发送的 RingBuffer 对象池统计。
+func (s *Sender) PoolStats() ringbuf.Stats {
+	return s.lastPoolStats
+}
+
+// SchedulerStats 返回最近一次发送的 agilePool 动态调度统计。
+func (s *Sender) SchedulerStats() scheduler.DynamicPoolStats {
+	return s.lastSchedStats
+}
+
+// GCStats 返回最近一次发送的 GC 与内存统计。
+func (s *Sender) GCStats() SenderGCStats {
+	return s.lastGCDelta
+}
+
+func (s *Sender) nextRandFloat() float64 {
+	for {
+		old := atomic.LoadUint64(&s.rngState)
+		if old == 0 {
+			old = 0x9e3779b97f4a7c15
+		}
+		x := old
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		if atomic.CompareAndSwapUint64(&s.rngState, old, x) {
+			return float64(x>>11) / float64(uint64(1)<<53)
+		}
+	}
 }
 
 // SetProgressCallback 设置进度回调函数
@@ -299,13 +364,8 @@ func NewSender(inputFilePath string, config encoder.EncoderConfig, fdtID uint8, 
 		log.Printf("[Sender] fdtID(%d) FEC=RaptorQ, Symbol=%d, SymbolsPerChunk=%d, Chunks=%d, ChunkBytes=%d, Ratio=%.2f, TotalSymbols=%d, Overhead=+%.2f%%",
 			fdtID, config.SymbolSize, symbolsPerChunk, chunkCount, chunkBytes,
 			config.RedundancyRatio, totalSym, overheadPct)
-	case encoder.EncoderReedSolomon:
-		totalShards := config.DataShards + config.ParityShards
-		overheadPct := float64(config.ParityShards) / float64(config.DataShards) * 100
-		log.Printf("[Sender] fdtID(%d) FEC=ReedSolomon, Data=%d, Parity=%d, TotalShards=%d, Overhead=+%.2f%%, Symbol=%d, SymbolsPerChunk=%d, Chunks=%d, ChunkBytes=%d",
-			fdtID, config.DataShards, config.ParityShards, totalShards,
-			overheadPct, config.SymbolSize, symbolsPerChunk, chunkCount, chunkBytes)
 	}
+	sender.rngState = uint64(time.Now().UnixNano()) ^ (uint64(fdtID) << 32) | 1
 	return sender, nil
 }
 
@@ -372,7 +432,7 @@ type sendTask struct {
 }
 
 // processSendTask 异步处理发送任务
-func (s *Sender) processSendTask(sck *sock.MsSocket, bufPool *sync.Pool, task sendTask, rng *rand.Rand) {
+func (s *Sender) processSendTask(sck *sock.MsSocket, bufPool *ringbuf.ByteRingPool, task sendTask) {
 	buf := task.buf
 	chunkIdx := task.chunkIdx
 	symbolID := task.symbolID
@@ -395,27 +455,27 @@ func (s *Sender) processSendTask(sck *sock.MsSocket, bufPool *sync.Pool, task se
 	copy(buf[:meta.LCTHeaderLength], lctBytes)
 
 	// 随机丢包：按 dropRatio 概率跳过发送
-	if s.dropRatio > 0 && rng.Float64() < s.dropRatio {
+	if s.dropRatio > 0 && s.nextRandFloat() < s.dropRatio {
 		bufPool.Put(buf[:cap(buf)])
 		return
 	}
 
 	// 发送数据
 	if _, err := sck.Socket.WriteToUDP(buf, sck.Addr); err != nil {
-			log.Printf("write failed: chunk %d symbol %d: %v", chunkIdx, symbolID, err)
+		log.Printf("write failed: chunk %d symbol %d: %v", chunkIdx, symbolID, err)
 		bufPool.Put(buf[:cap(buf)])
 		atomic.StoreInt32(&s.fatalSendErr, 1) // 标记致命错误
 		return
 	}
 	// 标记连接已使用
 	sck.MarkSent()
+	atomic.StoreInt64(&s.lastPacketUnixNano, time.Now().UnixNano())
 
 	// 标记发送开始（第一次成功写）
 	if atomic.CompareAndSwapInt32(&s.sendStarted, 0, 1) {
 		s.sendStart = time.Now()
-		// log.Printf("fdtID(%d): send started at %s", s.fdtID, s.sendStart.Format(time.RFC3339Nano))
 	}
-	// 返还缓冲区到池中
+	// 返还缓冲区到 RingBuffer 池中
 	bufPool.Put(buf[:cap(buf)])
 
 	// 更新统计信息
@@ -428,11 +488,6 @@ func (s *Sender) processSendTask(sck *sock.MsSocket, bufPool *sync.Pool, task se
 
 // GetTotalBytesToSend 计算预计发送的总字节数（包含头部）
 func (s *Sender) GetTotalBytesToSend() int64 {
-	if s.config.Type == encoder.EncoderReedSolomon {
-		totalSymbols := int64(s.chunkCount) * int64(s.config.DataShards+s.config.ParityShards)
-		return totalSymbols * int64(s.config.SymbolSize+meta.LCTHeaderLength)
-	}
-
 	// For NoCode and RaptorQ
 	symSize := int64(s.config.SymbolSize)
 	if symSize == 0 {
@@ -544,30 +599,25 @@ func (s *Sender) Start(ctx context.Context) error {
 	}()
 	defer close(keepAliveStop)
 
-	// 初始化缓冲区池
-	bufPool := &sync.Pool{
-		New: func() interface{} {
-			// LCT header (24 bytes) + symbol size
-			return make([]byte, 0, meta.LCTHeaderLength+int(s.config.SymbolSize))
-		},
-	}
+	// 初始化预分配 RingBuffer 缓冲池（替代 sync.Pool，消除 GC 扫描与周期性清空抖动）
+	packetBufSize := meta.LCTHeaderLength + int(s.config.SymbolSize)
+	bufPool := ringbuf.NewByteRingPool(32768, packetBufSize)
 
-	workerCount := runtime.NumCPU()
-	// 创建发送任务通道
-	taskChan := make(chan sendTask, 8192)
-	var wgSender sync.WaitGroup
-	wgSender.Add(workerCount)
-	for i := 0; i < workerCount; i++ {
-		// 每个 worker 独立随机源，避免全局 rand 锁竞争导致分布不均
-		rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(i)))
-		// 启动发送工作协程
-		go func(rng *rand.Rand) {
-			defer wgSender.Done()
-			for task := range taskChan {
-				s.processSendTask(conn, bufPool, task, rng)
-			}
-		}(rng)
+	// 使用基于 agilePool/v2 的动态协程池根据任务量动态调度发送 goroutine
+	maxWorkers := int64(runtime.NumCPU() * 4)
+	if maxWorkers < 8 {
+		maxWorkers = 8
 	}
+	dynPool := scheduler.NewDynamicPool(scheduler.DynamicPoolConfig{
+		PoolOptions: scheduler.PoolOptions{
+			MaxWorkers:        maxWorkers,
+			TaskQueueSize:     16384,
+			WarmIdleWorkers:   -1,
+			UseBacklogScaling: true,
+			CleanPeriod:       200 * time.Millisecond,
+		},
+	})
+	defer dynPool.Close()
 
 	// 移除 mmap，改用直接文件读取
 	// mappedData, mapErr := mmap.Map(s.inputFile, mmap.RDONLY, 0)
@@ -628,8 +678,8 @@ func (s *Sender) Start(ctx context.Context) error {
 			}
 		}
 
-		// 从池中获取缓冲区并复制数据
-		buf := bufPool.Get().([]byte)
+		// 从 RingBuffer 池获取缓冲区并复制数据
+		buf := bufPool.Get()
 		needed := meta.LCTHeaderLength + len(symbolData)
 		if cap(buf) < needed {
 			buf = make([]byte, needed)
@@ -637,17 +687,27 @@ func (s *Sender) Start(ctx context.Context) error {
 		buf = buf[:needed]
 		copy(buf[meta.LCTHeaderLength:], symbolData)
 
+		// 创新点三（正交设计）：先 FEC 编码，后逐符号 SM4-CTR 加密（密文长度与明文严格一致）
+		if s.symbolCipher != nil {
+			payload := buf[meta.LCTHeaderLength:needed]
+			if encErr := s.symbolCipher.CryptSymbol(s.toi, chunkIdx, symbolID, payload, payload); encErr != nil {
+				bufPool.Put(buf[:cap(buf)])
+				return fmt.Errorf("SM4-CTR encrypt failed: %w", encErr)
+			}
+		}
+
 		// 发生致命错误时停止编码，防止空转
 		if atomic.LoadInt32(&s.fatalSendErr) == 1 {
 			bufPool.Put(buf[:cap(buf)])
 			return fmt.Errorf("fatal send error")
 		}
-		// 发送到通道
-		select {
-		case taskChan <- sendTask{chunkIdx: chunkIdx, symbolID: symbolID, buf: buf}:
-		case <-ctx.Done():
+		task := sendTask{chunkIdx: chunkIdx, symbolID: symbolID, buf: buf}
+		if subErr := dynPool.SubmitCtx(ctx, func() error {
+			s.processSendTask(conn, bufPool, task)
+			return nil
+		}); subErr != nil {
 			bufPool.Put(buf[:cap(buf)])
-			return ctx.Err()
+			return subErr
 		}
 		return nil
 	})
@@ -656,9 +716,10 @@ func (s *Sender) Start(ctx context.Context) error {
 	var err error
 	err = s.encoder.Encode(ctx, s.chunkCount, provider, callback)
 
-	// 关闭通道并等待发送完成
-	close(taskChan)
-	wgSender.Wait()
+	// 等待 agilePool 动态调度池中的所有发送任务完成
+	dynPool.Wait()
+	s.lastPoolStats = bufPool.Stats()
+	s.lastSchedStats = dynPool.Stats()
 
 	// 标记发送结束并记录时间（如果曾经开始过）
 	if atomic.LoadInt32(&s.sendStarted) == 1 {
@@ -715,13 +776,6 @@ func (s *Sender) Start(ctx context.Context) error {
 			totalSymWithRatio := int64(float64(baseSymbols) * s.config.RedundancyRatio)
 			log.Printf("fdtID(%d):   RaptorQ detail: baseSymbols~%d, withRatio=%d, actualSent=%d, extra=%+d",
 				s.fdtID, baseSymbols, totalSymWithRatio, totalPackets, totalPackets-int64(baseSymbols))
-		case encoder.EncoderReedSolomon:
-			totalShards := int64(s.config.DataShards + s.config.ParityShards)
-			dataSymbols := int64(s.chunkCount) * int64(s.config.DataShards)
-			baseSymbols = dataSymbols
-			expectedSymbols := int64(s.chunkCount) * totalShards
-			log.Printf("fdtID(%d):   ReedSolomon detail: dataSymbols=%d, totalShards=%d, expectedSymbols=%d, actualSent=%d",
-				s.fdtID, dataSymbols, totalShards, expectedSymbols, totalPackets)
 		case encoder.EncoderNoCode:
 			symSz := int64(s.config.SymbolSize)
 			if symSz == 0 {
@@ -761,17 +815,34 @@ func (s *Sender) Start(ctx context.Context) error {
 			)
 		}
 
-		// Memory Profile
+		// Memory & GC Profile (含 GC 次数与停顿抖动)
 		var memStatsEnd runtime.MemStats
 		runtime.ReadMemStats(&memStatsEnd)
-		// fmt.Printf("=== Memory Profile Results for Current Send Session ===\n")
-		// fmt.Printf("Total Allocated Memory: %v bytes\n", memStatsEnd.TotalAlloc-memStatsStart.TotalAlloc)
-		// fmt.Printf("Peak Heap Memory: %v bytes, %v MB\n", memStatsEnd.HeapAlloc, memStatsEnd.HeapAlloc/(1024*1024))
-		// fmt.Printf("System Memory (Sys): %d MB\n", memStatsEnd.Sys/(1024*1024))
-		// fmt.Printf("Heap Idle Memory: %d MB\n", memStatsEnd.HeapIdle/(1024*1024))
-		// fmt.Printf("Garbage Collection Count: %v\n", memStatsEnd.NumGC-memStatsStart.NumGC)
-		// fmt.Printf("Memory Allocation Count: %v\n", memStatsEnd.Mallocs-memStatsStart.Mallocs)
-		// fmt.Printf("Heap Objects Count: %v\n", memStatsEnd.HeapObjects)
+		var maxPauseNs uint64
+		numGC := memStatsEnd.NumGC - memStatsStart.NumGC
+		if numGC > 0 {
+			n := int(numGC)
+			if n > 256 {
+				n = 256
+			}
+			for i := 0; i < n; i++ {
+				idx := (memStatsEnd.NumGC - 1 - uint32(i)) % 256
+				if memStatsEnd.PauseNs[idx] > maxPauseNs {
+					maxPauseNs = memStatsEnd.PauseNs[idx]
+				}
+			}
+		}
+		s.lastGCDelta = SenderGCStats{
+			NumGC:        numGC,
+			PauseTotalNs: memStatsEnd.PauseTotalNs - memStatsStart.PauseTotalNs,
+			MaxPauseNs:   maxPauseNs,
+			HeapAlloc:    memStatsEnd.HeapAlloc,
+			TotalAlloc:   memStatsEnd.TotalAlloc - memStatsStart.TotalAlloc,
+			Sys:          memStatsEnd.Sys,
+			Duration:     dur,
+			Throughput:   mbps,
+			Goodput:      goodput,
+		}
 	}
 	return err
 }
@@ -783,8 +854,6 @@ func fecTypeName(t encoder.EncoderType) string {
 		return "NoCode"
 	case encoder.EncoderRaptorQ:
 		return "RaptorQ"
-	case encoder.EncoderReedSolomon:
-		return "ReedSolomon"
 	default:
 		return "Unknown"
 	}

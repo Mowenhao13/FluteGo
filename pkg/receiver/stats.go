@@ -80,6 +80,8 @@ type TransferStats struct {
 	MemSys          uint64
 	MemHeapIdle     uint64
 	GCCount         uint32
+	PauseTotalNs    uint64
+	MaxPauseNs      uint64
 	MallocCount     uint64
 	HeapObjects     uint64
 	Status          string
@@ -110,8 +112,6 @@ func (r *Receiver) CollectStats(status string) TransferStats {
 		fecType = "NoCode"
 	case 1:
 		fecType = "RaptorQ"
-	case 2:
-		fecType = "ReedSolomon"
 	default:
 		fecType = "Unknown"
 	}
@@ -126,9 +126,23 @@ func (r *Receiver) CollectStats(status string) TransferStats {
 		recovered = rq.GetRecoveredCount()
 	}
 
-	// 收集内存统计信息
+	// 收集内存统计信息（含 GC 次数与暂停抖动）
 	var memStatsEnd runtime.MemStats
 	runtime.ReadMemStats(&memStatsEnd)
+	numGC := memStatsEnd.NumGC - r.memStatsStart.NumGC
+	var maxPauseNs uint64
+	if numGC > 0 {
+		n := int(numGC)
+		if n > 256 {
+			n = 256
+		}
+		for i := 0; i < n; i++ {
+			idx := (memStatsEnd.NumGC - 1 - uint32(i)) % 256
+			if memStatsEnd.PauseNs[idx] > maxPauseNs {
+				maxPauseNs = memStatsEnd.PauseNs[idx]
+			}
+		}
+	}
 
 	// 计算 RaptorQ 相关参数
 	// SourceBlockSymbols: 文件总基符号数 = ceil(fileSize / symbolSize)
@@ -176,7 +190,9 @@ func (r *Receiver) CollectStats(status string) TransferStats {
 		MemPeakHeap:     memStatsEnd.HeapAlloc,
 		MemSys:          memStatsEnd.Sys,
 		MemHeapIdle:     memStatsEnd.HeapIdle,
-		GCCount:         memStatsEnd.NumGC - r.memStatsStart.NumGC,
+		GCCount:         numGC,
+		PauseTotalNs:    memStatsEnd.PauseTotalNs - r.memStatsStart.PauseTotalNs,
+		MaxPauseNs:      maxPauseNs,
 		MallocCount:     memStatsEnd.Mallocs - r.memStatsStart.Mallocs,
 		HeapObjects:     memStatsEnd.HeapObjects,
 		Status:          status,

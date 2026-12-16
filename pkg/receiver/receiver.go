@@ -9,17 +9,20 @@ package receiver
 
 import (
 	constant "FluteGo/constant"
+	"FluteGo/pkg/audit"
+	flutecrypto "FluteGo/pkg/crypto"
 	"FluteGo/pkg/decoder"
 	"FluteGo/pkg/io"
 	"FluteGo/pkg/meta"
 	"FluteGo/pkg/pool"
+	"FluteGo/pkg/ringbuf"
 	"FluteGo/pkg/sock"
 	"FluteGo/pkg/utils"
 	"context"
 	stdErrors "errors"
-	"math"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -116,46 +119,58 @@ type Receiver struct {
 	closeOnce        sync.Once
 	dataChan         chan *WriteRequest
 	writerWg         sync.WaitGroup
-	writeRequestPool sync.Pool
-	enableMd5        bool // 是否启用MD5校验
+	writeRequestPool *ringbuf.RingPool[*WriteRequest]
+	enableMd5        bool          // 是否启用MD5校验
 	reportChan       chan<- Report // 保存报告通道用于发送进度更新
+	// 国密可信验证与诊断状态
+	symbolCipher *flutecrypto.SymbolCipher
+	expectedSM3  string
+	actualSM3    string
+	sm3Verified  bool
+	sigVerified  string
+	priority     string
+	encrypted    bool
+	chunkDiags   []chunkDiagAtomic
 	// 统计
 	currWritten   int64     // 当前已写入字节数
 	totalReceived int64     // 总共接收字节数（网络层，含 LCT 头部）
 	totalPackets  int64     // 总共接收数据包数
 	totalDropped  int64     // 总共丢包数
 	receiveErrs   int64     // 接收错误数
-		timedOut      int32     // 是否因超时而结束（原子操作）
+	timedOut      int32     // 是否因超时而结束（原子操作）
 	lastDataTime  int64     // 最后接收数据时间戳
 	startTime     time.Time // 接收开始时间（如果在 newReceiver 初始化，则为创建时间）
 	// per-file receive timing
 	receiveStarted int32
 	receiveStart   time.Time
 	receiveEnd     time.Time
-	lastPacketEnd  int64     // 最后一个数据包接收完成的时间戳（nanoseconds），用于纯接收速率计算
+	lastPacketEnd  int64 // 最后一个数据包接收完成的时间戳（nanoseconds），用于纯接收速率计算
 	memStatsStart  runtime.MemStats
 
 	// 异步数据包队列：startFileDataListener → packetChan → worker → processPacket
-	packetChan chan *queuedPacket
+	packetChan chan queuedPacket
 	packetWg   sync.WaitGroup
 
 	closed chan struct{} // 关闭信号，先于 packetChan 关闭，用于 EnqueuePooledPacket 优雅降级
 }
 
+type chunkDiagAtomic struct {
+	expectedSymbols    uint16
+	receivedSymbols    atomic.Int32
+	decoded            atomic.Bool
+	recovered          atomic.Bool
+	lastPacketUnixNano atomic.Int64
+}
+
 // queuedPacket 包装数据包及其来源 pool，用于在处理完成后归还缓冲区。
 type queuedPacket struct {
 	data []byte
-	pool *sync.Pool // nil 表示非池化缓冲区（如 orphan buffer），无需归还
+	pool *ringbuf.ByteRingPool // nil 表示非池化缓冲区（如 orphan buffer），无需归还
 }
 
-// PacketPool 是接收端共享的包缓冲区池，供 startFileDataListener 使用。
-// 通过复用缓冲区减少高吞吐下 GC 压力。
-var PacketPool = sync.Pool{
-	New: func() interface{} {
-		b := make([]byte, constant.MAX_PACKET_SIZE)
-		return b
-	},
-}
+// PacketPool 是接收端共享的包缓冲区 RingBuffer 池，供 startFileDataListener 使用。
+// 使用固定大小的预分配环形缓冲替代 sync.Pool，消除每包分配与周期性 GC 清理抖动。
+var PacketPool = ringbuf.NewByteRingPool(32768, constant.MAX_PACKET_SIZE)
 
 // WriteRequest 写入请求结构
 // 功能说明：
@@ -196,20 +211,15 @@ func initDecoderConfig(mt *meta.MetaPkt, saveDir string) decoder.DecoderConfig {
 		chunkSize = uint32(constant.DefaultChunkSize)
 	}
 	symbolSize := mt.Oti.SymbolSize
-	dataShards := mt.Oti.DataShards
-	parityShards := mt.Oti.ParityShards
 	maxPacketSize := mt.MaxPacketSize
 
 	decoderConfig := decoder.DecoderConfig{
-		Type:            decoder.DecoderType(decoderType),
-		FileSize:        fileSize,
-		ChunkSize:       chunkSize,
-		SymbolSize:      symbolSize,
-		DataShards:      uint16(dataShards),
-		ParityShards:    uint16(parityShards),
-		MaxPacketSize:   maxPacketSize,
-		FName:           constant.RsTmpRecvInDir + mt.File.Name,
-		OutputPath:      saveDir + mt.File.Name, // RS解码器的最终输出路径
+		Type:          decoder.DecoderType(decoderType),
+		FileSize:      fileSize,
+		ChunkSize:     chunkSize,
+		SymbolSize:    symbolSize,
+		MaxPacketSize: maxPacketSize,
+		OutputPath:    saveDir + mt.File.Name,
 	}
 
 	return decoderConfig
@@ -268,9 +278,6 @@ func InitReceiver(mt *meta.MetaPkt, saveDir string, enableMd5 bool) (*Receiver, 
 // 实际总包数以发送端日志为准。
 func calcExpectedPackets(config decoder.DecoderConfig, chunkCount uint32) int64 {
 	switch config.Type {
-	case decoder.DecoderReedSolomon:
-		return int64(chunkCount) * int64(config.DataShards+config.ParityShards)
-
 	case decoder.DecoderNoCode, decoder.DecoderRaptorQ:
 		// ChunkSize 现在是 symbol 数量，需要转换为字节数
 		chunkBytes := int64(config.ChunkSize) * int64(config.SymbolSize)
@@ -361,29 +368,47 @@ func newReceiver(outFilePath string, config decoder.DecoderConfig, fdtID uint8, 
 	// 预分配文件空间(全0填充)
 	file.Truncate(int64(config.FileSize))
 
+	// 初始化预分配 chunk 诊断数组（用于事后逐块回溯）
+	chunkDiags := make([]chunkDiagAtomic, expectedChunks)
+	symPerChunk := uint16(config.ChunkSize)
+	for i := uint32(0); i < expectedChunks; i++ {
+		if i < expectedChunks-1 {
+			chunkDiags[i].expectedSymbols = symPerChunk
+		} else if config.SymbolSize > 0 {
+			remBytes := config.FileSize - uint64(i)*uint64(config.ChunkSize)*uint64(config.SymbolSize)
+			exp := uint16((remBytes + uint64(config.SymbolSize) - 1) / uint64(config.SymbolSize))
+			if exp == 0 {
+				exp = 1
+			}
+			chunkDiags[i].expectedSymbols = exp
+		}
+	}
+
 	// 初始化接收端实例
 	receiver := &Receiver{
-		fdtID:          fdtID,
-		toi:            toi,
-		config:         config,
-		outputFile:     file,
-		startTime:      time.Now(),
-		outputPath:     outFilePath,
-			saveDir:        dir,
+		fdtID:           fdtID,
+		toi:             toi,
+		config:          config,
+		outputFile:      file,
+		startTime:       time.Now(),
+		outputPath:      outFilePath,
+		saveDir:         dir,
 		expectedChunks:  expectedChunks,
 		expectedPackets: expectedPackets,
 		expectedMd5:     expectedMd5,
-		enableMd5:      enableMd5,
-		finishChan:     make(chan struct{}),
-		OnComplete:     nil,
-		dataChan:       make(chan *WriteRequest, 10240), // 初始化缓冲通道（增大以容纳高吞吐场景下大量回调）
-		packetChan:     make(chan *queuedPacket, 32768), // 异步数据包队列（增大以容纳高吞吐场景）
-		closed:         make(chan struct{}),
-		writeRequestPool: sync.Pool{
-			New: func() interface{} {
-				return &WriteRequest{}
-			},
-		},
+		enableMd5:       enableMd5,
+		sigVerified:     "none",
+		priority:        "medium",
+		chunkDiags:      chunkDiags,
+		finishChan:      make(chan struct{}),
+		OnComplete:      nil,
+		dataChan:        make(chan *WriteRequest, 10240), // 初始化缓冲通道（增大以容纳高吞吐场景下大量回调）
+		packetChan:      make(chan queuedPacket, 32768),  // 异步数据包队列（值传递，零额外堆分配）
+		closed:          make(chan struct{}),
+		writeRequestPool: ringbuf.NewRingPool(4096,
+			func() *WriteRequest { return &WriteRequest{} },
+			func(wr *WriteRequest) { wr.Data = nil; wr.FdtID = 0; wr.Offset = 0; wr.ChunkIdx = 0 },
+		),
 	}
 
 	// 创建解码器实例
@@ -394,13 +419,8 @@ func newReceiver(outFilePath string, config decoder.DecoderConfig, fdtID uint8, 
 	}
 	receiver.decoder = dec
 
-	// // 启动 NcDecoder 监控（如果是 NoCode 类型）
-	// if ncDec, ok := dec.(*decoder.NcDecoder); ok {
-	// 	ncDec.Monitor()
-	// }
-
-	// 启动写入循环：RaptorQ/NoCode 以及 Reed-Solomon 都需要写入循环
-	if receiver.config.Type == decoder.DecoderRaptorQ || receiver.config.Type == decoder.DecoderNoCode || receiver.config.Type == decoder.DecoderReedSolomon {
+	// 启动写入循环：RaptorQ 和 NoCode 都需要写入循环
+	if receiver.config.Type == decoder.DecoderRaptorQ || receiver.config.Type == decoder.DecoderNoCode {
 		receiver.startWriterLoop()
 	}
 
@@ -408,6 +428,58 @@ func newReceiver(outFilePath string, config decoder.DecoderConfig, fdtID uint8, 
 	receiver.startPacketLoop()
 
 	return receiver, nil
+}
+
+// SetSymbolCipher 设置可选的 SM4-CTR 逐符号解密器。
+func (r *Receiver) SetSymbolCipher(c *flutecrypto.SymbolCipher) {
+	r.symbolCipher = c
+}
+
+// SetSecurityMeta 设置 FDT 携带的安全与优先级元数据。
+func (r *Receiver) SetSecurityMeta(expectedSM3, sigVerified, priority string, encrypted bool) {
+	r.expectedSM3 = expectedSM3
+	if sigVerified != "" {
+		r.sigVerified = sigVerified
+	}
+	if priority != "" {
+		r.priority = priority
+	}
+	r.encrypted = encrypted
+}
+
+// GetChunkDiagnostics 返回逐块接收与恢复诊断信息。
+func (r *Receiver) GetChunkDiagnostics() []audit.ChunkDiag {
+	out := make([]audit.ChunkDiag, len(r.chunkDiags))
+	for i := range r.chunkDiags {
+		out[i] = audit.ChunkDiag{
+			ChunkIdx:           uint32(i),
+			ExpectedSymbols:    r.chunkDiags[i].expectedSymbols,
+			ReceivedSymbols:    int(r.chunkDiags[i].receivedSymbols.Load()),
+			Recovered:          r.chunkDiags[i].recovered.Load(),
+			Decoded:            r.chunkDiags[i].decoded.Load(),
+			LastPacketUnixNano: r.chunkDiags[i].lastPacketUnixNano.Load(),
+		}
+	}
+	return out
+}
+
+// GetVerificationResult 返回文件校验与安全元信息。
+func (r *Receiver) GetVerificationResult() (expectedSM3, actualSM3 string, sm3Verified bool, sigVerified string, encrypted bool, priority string) {
+	return r.expectedSM3, r.actualSM3, r.sm3Verified, r.sigVerified, r.encrypted, r.priority
+}
+
+// GetLastPacketTime 返回最后一次接收有效包的时间。
+func (r *Receiver) GetLastPacketTime() time.Time {
+	ns := atomic.LoadInt64(&r.lastPacketEnd)
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+// GetFinishedChunks 返回已写入完成的块数与预期总块数以及恢复块数。
+func (r *Receiver) GetChunkSummary() (done, total, recovered uint32) {
+	return atomic.LoadUint32(&r.finishedChunks), r.expectedChunks, r.getRecoveredCount()
 }
 
 // startPacketLoop 启动异步数据包消费循环
@@ -447,7 +519,7 @@ func (r *Receiver) EnqueuePacket(ctx context.Context, data []byte) error {
 // pool 非 nil 时，worker 处理完后会自动归还缓冲区。
 // 使用带超时的阻塞式入队，避免高吞吐下大量丢包。
 // NoCode 模式下丢一个包就导致 chunk 不完整，因此不能静默丢弃。
-func (r *Receiver) EnqueuePooledPacket(ctx context.Context, data []byte, pool *sync.Pool) error {
+func (r *Receiver) EnqueuePooledPacket(ctx context.Context, data []byte, pool *ringbuf.ByteRingPool) error {
 	select {
 	case <-r.closed:
 		// 接收器已关闭，丢弃数据包
@@ -455,7 +527,7 @@ func (r *Receiver) EnqueuePooledPacket(ctx context.Context, data []byte, pool *s
 			pool.Put(data[:cap(data)])
 		}
 		return fmt.Errorf("receiver closed for fdtID=%d", r.fdtID)
-	case r.packetChan <- &queuedPacket{data: data, pool: pool}:
+	case r.packetChan <- queuedPacket{data: data, pool: pool}:
 		return nil
 	case <-time.After(500 * time.Millisecond):
 		// 超时丢弃，防止完全阻塞接收主循环
@@ -511,16 +583,15 @@ func (r *Receiver) startWriterLoop() {
 
 				// 更新写入统计
 				atomic.AddInt64(&r.currWritten, int64(len(req.Data)))
+				chunkIdx := req.ChunkIdx
 
 				// 回收写入请求对象
 				req.Data = nil
 				r.writeRequestPool.Put(req)
 
-				// log.Printf("Writer worker %d completed write for chunkIdx=%d, total written=%d", id, req.ChunkIdx, atomic.LoadInt64(&r.currWritten))
-
 				// 检查是否所有分片都已接收完成
 				// 使用双重保险：1. chunk去重计数 2. 字节数检查
-				_, loaded := r.completedChunks.LoadOrStore(req.ChunkIdx, true)
+				_, loaded := r.completedChunks.LoadOrStore(chunkIdx, true)
 				var finished uint32
 				if !loaded {
 					finished = atomic.AddUint32(&r.finishedChunks, 1)
@@ -657,8 +728,15 @@ func (r *Receiver) startWriterLoop() {
 //
 //	通道满时记录警告并返回错误，避免阻塞解码器
 func (r *Receiver) OnDecodedData(data []byte, offset int64, chunkIdx uint32) error {
-	// 从对象池获取写入请求对象
-	req := r.writeRequestPool.Get().(*WriteRequest)
+	if int(chunkIdx) < len(r.chunkDiags) {
+		r.chunkDiags[chunkIdx].decoded.Store(true)
+		if int(r.chunkDiags[chunkIdx].receivedSymbols.Load()) > int(r.chunkDiags[chunkIdx].expectedSymbols) {
+			r.chunkDiags[chunkIdx].recovered.Store(true)
+		}
+	}
+
+	// 从 RingPool 对象池获取写入请求对象
+	req := r.writeRequestPool.Get()
 	req.FdtID = r.fdtID
 	req.Data = data
 	req.Offset = offset
@@ -700,8 +778,6 @@ func (r *Receiver) showDecoderInfo() {
 	switch config.Type {
 	case decoder.DecoderRaptorQ:
 		decoderType = "RaptorQ"
-	case decoder.DecoderReedSolomon:
-		decoderType = "ReedSolomon"
 	case decoder.DecoderNoCode:
 		decoderType = "NoCode"
 	default:
@@ -714,17 +790,11 @@ func (r *Receiver) showDecoderInfo() {
 		config.FileSize,
 		float64(config.FileSize)/(1024*1024))
 
-	// 根据解码器类型显示不同的参数
+	// 根据解码器类型显示参数
 	switch config.Type {
 	case decoder.DecoderRaptorQ, decoder.DecoderNoCode:
 		log.Printf("符号大小: %d bytes", config.SymbolSize)
 		log.Printf("Chunk大小: %d symbols (%d bytes)", config.ChunkSize, int64(config.ChunkSize)*int64(config.SymbolSize))
-
-case decoder.DecoderReedSolomon:
-		log.Printf("数据分片: %d", config.DataShards)
-		log.Printf("校验分片: %d", config.ParityShards)
-		log.Printf("总分片: %d", config.DataShards+config.ParityShards)
-		log.Printf("Chunk大小: %d bytes", config.ChunkSize)
 	}
 
 	log.Printf("最大数据包大小: %d bytes", config.MaxPacketSize)
@@ -967,7 +1037,25 @@ func (r *Receiver) runLifecycle(ctx context.Context, conns []*sock.MsSocket) err
 	}
 	close(pollDone)
 
-	if r.enableMd5 {
+	// 落盘后流式计算 SM3 / MD5 复核
+	if r.expectedSM3 != "" {
+		if _, seekErr := r.outputFile.Seek(0, 0); seekErr == nil {
+			if actualSM3, sm3Err := flutecrypto.SM3Reader(r.outputFile); sm3Err != nil {
+				log.Printf("Failed to calculate SM3: %v", sm3Err)
+			} else {
+				r.actualSM3 = actualSM3
+				if actualSM3 == r.expectedSM3 {
+					r.sm3Verified = true
+					log.Printf("SM3 verified successfully: %s", actualSM3)
+				} else {
+					r.sm3Verified = false
+					log.Printf("SM3 mismatch: expected %s, got %s", r.expectedSM3, actualSM3)
+				}
+			}
+		}
+	}
+
+	if r.enableMd5 && r.expectedMd5 != "" {
 		// 验证MD5
 		recvMd5, err := utils.CalculateMd5(r.outputFile)
 		if err != nil {
@@ -1127,14 +1215,28 @@ func (r *Receiver) processPacket(ctx context.Context, msck *sock.MsSocket, data 
 	chunkIdx := lctHeader.ChunkIndex
 	symbolIdx := lctHeader.SymbolID
 
+	if int(chunkIdx) < len(r.chunkDiags) {
+		r.chunkDiags[chunkIdx].receivedSymbols.Add(1)
+		r.chunkDiags[chunkIdx].lastPacketUnixNano.Store(time.Now().UnixNano())
+	}
+
 	// 标记接收开始（第一次有效数据）
 	if atomic.CompareAndSwapInt32(&r.receiveStarted, 0, 1) {
 		r.receiveStart = time.Now()
 		// log.Printf("fdtID(%d): receive started at %s", r.fdtID, r.receiveStart.Format(time.RFC3339Nano))
 	}
 
+	payload := data[meta.LCTHeaderLength:n]
+	// 创新点三（正交设计）：先逐符号 SM4-CTR 解密，后交由 FEC 解码器重组
+	if r.symbolCipher != nil {
+		if decErr := r.symbolCipher.CryptSymbol(r.toi, chunkIdx, symbolIdx, payload, payload); decErr != nil {
+			log.Printf("SM4-CTR decrypt failed for chunk %d, symbol %d: %v", chunkIdx, symbolIdx, decErr)
+			return
+		}
+	}
+
 	// 提交给解码器
-	if err := r.decoder.AddSymbol(chunkIdx, symbolIdx, data[meta.LCTHeaderLength:n]); err != nil {
+	if err := r.decoder.AddSymbol(chunkIdx, symbolIdx, payload); err != nil {
 		// 仅记录错误，不退出接收循环
 		log.Printf("AddSymbol failed for chunk %d, symbol %d: %v", chunkIdx, symbolIdx, err)
 		return
