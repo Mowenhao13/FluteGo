@@ -217,6 +217,10 @@ test.describe('FluteGo WebUI E2E Suite', () => {
     await expect(page.locator('#diag-modal')).toHaveClass(/open/);
     await expect(page.locator('#diag-title')).toContainText('signed-firmware.bin');
     await expect(page.locator('[data-testid="diag-last-packet"]')).toHaveText('2026-12-16T05:16:30Z');
+    await expect(page.locator('[data-testid="diag-tail-latency"]')).toContainText('145.0 µs');
+    await expect(page.locator('[data-testid="diag-gc-jitter"]')).toContainText('3 次');
+    await expect(page.locator('[data-testid="diag-goroutines"]')).toHaveText('18 / 34 / 19');
+    await expect(page.locator('[data-testid="diag-heap-alloc"]')).toContainText('24.00 MB');
     await expect(page.locator('#diag-chunks-tbody tr')).toHaveCount(4);
     await expect(page.locator('#diag-chunks-tbody')).toContainText('recovered');
     await page.click('#diag-close-btn');

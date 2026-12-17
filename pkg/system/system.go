@@ -14,6 +14,7 @@ import (
 	"FluteGo/pkg/errs"
 	"FluteGo/pkg/filedesc"
 	meta "FluteGo/pkg/meta"
+	"FluteGo/pkg/metrics"
 	"FluteGo/pkg/oti"
 	"FluteGo/pkg/pool"
 	receiver "FluteGo/pkg/receiver"
@@ -121,6 +122,7 @@ type FileDiagnostics struct {
 	Encrypted       bool
 	Priority        string
 	Stats           receiver.TransferStats
+	Profile         metrics.ProfileReport
 	Chunks          []audit.ChunkDiag
 }
 
@@ -576,6 +578,7 @@ func (s *ReceiverSystem) GetDiagnostics(fdtID *uint8) []FileDiagnostics {
 			lastStr = lastPkt.Format(time.RFC3339Nano)
 		}
 		stats := recv.CollectStats("receiving")
+		prof := recv.GetLiveProfile()
 		resultMap[id] = FileDiagnostics{
 			FdtID:           id,
 			FileName:        stats.FileName,
@@ -591,6 +594,7 @@ func (s *ReceiverSystem) GetDiagnostics(fdtID *uint8) []FileDiagnostics {
 			Encrypted:       enc,
 			Priority:        prio,
 			Stats:           stats,
+			Profile:         prof,
 			Chunks:          recv.GetChunkDiagnostics(),
 		}
 		return true
@@ -1089,6 +1093,7 @@ func (s *ReceiverSystem) runReceiver(mainCtx context.Context, task *meta.MetaPkt
 		if !lastPkt.IsZero() {
 			lastPktStr = lastPkt.Format(time.RFC3339Nano)
 		}
+		prof := recv.FinishProfile()
 		stats := recv.CollectStats(statusStr)
 		chunkDiags := recv.GetChunkDiagnostics()
 
@@ -1107,6 +1112,7 @@ func (s *ReceiverSystem) runReceiver(mainCtx context.Context, task *meta.MetaPkt
 			Encrypted:       enc,
 			Priority:        prio,
 			Stats:           stats,
+			Profile:         prof,
 			Chunks:          chunkDiags,
 		}
 		s.diagMu.Lock()
@@ -1114,8 +1120,10 @@ func (s *ReceiverSystem) runReceiver(mainCtx context.Context, task *meta.MetaPkt
 		s.diagMu.Unlock()
 
 		if s.AuditLogger != nil {
-			detail := fmt.Sprintf("fec=%s throughput=%.2fMbps sm3Match=%v sig=%s gc=%d maxPause=%dns",
-				stats.FECType, stats.ThroughputMbps, sm3OK, sigVer, stats.GCCount, stats.MaxPauseNs)
+			detail := fmt.Sprintf("fec=%s throughput=%.2fMbps sm3Match=%v sig=%s pktP99=%dns gc=%d pauseP99=%dns maxPause=%dns peakG=%d allocObjs=%d",
+				stats.FECType, stats.ThroughputMbps, sm3OK, sigVer,
+				prof.PacketLatency.P99Ns, stats.GCCount, prof.Runtime.PauseP99Ns, stats.MaxPauseNs,
+				prof.Runtime.PeakGoroutines, prof.Runtime.AllocObjects)
 			_, _ = s.AuditLogger.Log(audit.AuditEntry{
 				Role:            "receiver",
 				EventType:       "receive_" + statusStr,

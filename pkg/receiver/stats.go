@@ -47,44 +47,76 @@ var CSVHeader = []string{
 	"sys_mem_mb",
 	"heap_idle_mem_mb",
 	"gc_count",
+	"pause_total_ns",
+	"pause_p99_ns",
+	"pause_max_ns",
+	"pause_stddev_ns",
+	"gc_cpu_fraction",
 	"malloc_count",
+	"free_count",
 	"heap_objects",
+	"start_goroutines",
+	"peak_goroutines",
+	"end_goroutines",
+	"peak_heap_bytes",
+	"heap_inuse_bytes",
+	"pkt_p50_ns",
+	"pkt_p95_ns",
+	"pkt_p99_ns",
+	"pkt_max_ns",
+	"chunk_p99_ns",
 	"status",
 }
 
 type TransferStats struct {
-	Timestamp       time.Time
-	FdtID           uint8
-	FECType         string
-	FileName        string
-	FileSize        uint64
-	SymbolSize      uint16
-	ChunkSize       uint32
-	MaxPacketSize   uint16
-	ChunksFinished  uint32
-	ExpectedChunks  uint32
-	ChunksRecovered uint32
-	ChunksMissing   uint32
-	Duration        time.Duration
-	BytesReceived   int64
-	ThroughputMbps  float64
-	PacketsRecv     int64
-	ExpectedPkts    int64
-	PacketRatio     float64
-	SourceBlockSym  int64   // RaptorQ: 源块符号数（总基符号数）
-	RepairSymbols   int64   // RaptorQ: 修复符号数（预期总符号 - 源符号）
-	RedundancyRatio float64 // RaptorQ: 冗余比例
-	TotalSymbols    int64   // RaptorQ: 总发送符号数（预期）
-	MemTotalAlloc   uint64
-	MemPeakHeap     uint64
-	MemSys          uint64
-	MemHeapIdle     uint64
-	GCCount         uint32
-	PauseTotalNs    uint64
-	MaxPauseNs      uint64
-	MallocCount     uint64
-	HeapObjects     uint64
-	Status          string
+	Timestamp          time.Time
+	FdtID              uint8
+	FECType            string
+	FileName           string
+	FileSize           uint64
+	SymbolSize         uint16
+	ChunkSize          uint32
+	MaxPacketSize      uint16
+	ChunksFinished     uint32
+	ExpectedChunks     uint32
+	ChunksRecovered    uint32
+	ChunksMissing      uint32
+	Duration           time.Duration
+	BytesReceived      int64
+	ThroughputMbps     float64
+	PacketsRecv        int64
+	ExpectedPkts       int64
+	PacketRatio        float64
+	SourceBlockSym     int64   // RaptorQ: 源块符号数（总基符号数）
+	RepairSymbols      int64   // RaptorQ: 修复符号数（预期总符号 - 源符号）
+	RedundancyRatio    float64 // RaptorQ: 冗余比例
+	TotalSymbols       int64   // RaptorQ: 总发送符号数（预期）
+	MemTotalAlloc      uint64
+	MemPeakHeap        uint64
+	MemPeakSampledHeap uint64
+	MemHeapInuse       uint64
+	MemSys             uint64
+	MemHeapIdle        uint64
+	GCCount            uint32
+	PauseTotalNs       uint64
+	PauseP50Ns         uint64
+	PauseP95Ns         uint64
+	PauseP99Ns         uint64
+	MaxPauseNs         uint64
+	PauseStdDevNs      float64
+	GCCPUFraction      float64
+	MallocCount        uint64
+	FreeCount          uint64
+	HeapObjects        uint64
+	StartGoroutines    int
+	PeakGoroutines     int
+	EndGoroutines      int
+	PktP50LatencyNs    int64
+	PktP95LatencyNs    int64
+	PktP99LatencyNs    int64
+	PktMaxLatencyNs    int64
+	ChunkP99LatencyNs  int64
+	Status             string
 }
 
 func (r *Receiver) CollectStats(status string) TransferStats {
@@ -126,7 +158,11 @@ func (r *Receiver) CollectStats(status string) TransferStats {
 		recovered = rq.GetRecoveredCount()
 	}
 
-	// 收集内存统计信息（含 GC 次数与暂停抖动）
+	// 收集内存、GC 抖动、goroutine 与 P99 尾延迟统计
+	prof := r.GetLiveProfile()
+	if status != "receiving" && r.profileReady.Load() {
+		prof = r.profileRep
+	}
 	var memStatsEnd runtime.MemStats
 	runtime.ReadMemStats(&memStatsEnd)
 	numGC := memStatsEnd.NumGC - r.memStatsStart.NumGC
@@ -142,6 +178,45 @@ func (r *Receiver) CollectStats(status string) TransferStats {
 				maxPauseNs = memStatsEnd.PauseNs[idx]
 			}
 		}
+	}
+	pauseTotal := memStatsEnd.PauseTotalNs - r.memStatsStart.PauseTotalNs
+	totalAlloc := memStatsEnd.TotalAlloc - r.memStatsStart.TotalAlloc
+	mallocs := memStatsEnd.Mallocs - r.memStatsStart.Mallocs
+	frees := memStatsEnd.Frees - r.memStatsStart.Frees
+	heapAlloc := memStatsEnd.HeapAlloc
+	peakSampledHeap := memStatsEnd.HeapAlloc
+	heapInuse := memStatsEnd.HeapInuse
+	sysMem := memStatsEnd.Sys
+	heapIdle := memStatsEnd.HeapIdle
+	heapObjects := memStatsEnd.HeapObjects
+	startG := runtime.NumGoroutine()
+	peakG := startG
+	endG := startG
+	var pauseP50, pauseP95, pauseP99 uint64
+	var pauseStdDev, gcCPUFrac float64
+	if prof.Runtime.DurationNs > 0 {
+		numGC = prof.Runtime.NumGC
+		pauseTotal = prof.Runtime.PauseTotalNs
+		pauseP50 = prof.Runtime.PauseP50Ns
+		pauseP95 = prof.Runtime.PauseP95Ns
+		pauseP99 = prof.Runtime.PauseP99Ns
+		if prof.Runtime.PauseMaxNs > maxPauseNs {
+			maxPauseNs = prof.Runtime.PauseMaxNs
+		}
+		pauseStdDev = prof.Runtime.PauseStdDevNs
+		gcCPUFrac = prof.Runtime.GCCPUFraction
+		totalAlloc = prof.Runtime.TotalAllocBytes
+		mallocs = prof.Runtime.AllocObjects
+		frees = prof.Runtime.FreeObjects
+		heapAlloc = prof.Runtime.HeapAllocBytes
+		peakSampledHeap = prof.Runtime.PeakHeapAllocBytes
+		heapInuse = prof.Runtime.HeapInuseBytes
+		sysMem = prof.Runtime.SysBytes
+		heapIdle = prof.Runtime.HeapIdleBytes
+		heapObjects = prof.Runtime.LiveObjects
+		startG = prof.Runtime.StartGoroutines
+		peakG = prof.Runtime.PeakGoroutines
+		endG = prof.Runtime.EndGoroutines
 	}
 
 	// 计算 RaptorQ 相关参数
@@ -186,16 +261,32 @@ func (r *Receiver) CollectStats(status string) TransferStats {
 		RepairSymbols:   repairSymbols,
 		RedundancyRatio: redundancyRatio,
 		TotalSymbols:    totalSymbols,
-		MemTotalAlloc:   memStatsEnd.TotalAlloc - r.memStatsStart.TotalAlloc,
-		MemPeakHeap:     memStatsEnd.HeapAlloc,
-		MemSys:          memStatsEnd.Sys,
-		MemHeapIdle:     memStatsEnd.HeapIdle,
-		GCCount:         numGC,
-		PauseTotalNs:    memStatsEnd.PauseTotalNs - r.memStatsStart.PauseTotalNs,
-		MaxPauseNs:      maxPauseNs,
-		MallocCount:     memStatsEnd.Mallocs - r.memStatsStart.Mallocs,
-		HeapObjects:     memStatsEnd.HeapObjects,
-		Status:          status,
+		MemTotalAlloc:      totalAlloc,
+		MemPeakHeap:        heapAlloc,
+		MemPeakSampledHeap: peakSampledHeap,
+		MemHeapInuse:       heapInuse,
+		MemSys:             sysMem,
+		MemHeapIdle:        heapIdle,
+		GCCount:            numGC,
+		PauseTotalNs:       pauseTotal,
+		PauseP50Ns:         pauseP50,
+		PauseP95Ns:         pauseP95,
+		PauseP99Ns:         pauseP99,
+		MaxPauseNs:         maxPauseNs,
+		PauseStdDevNs:      pauseStdDev,
+		GCCPUFraction:      gcCPUFrac,
+		MallocCount:        mallocs,
+		FreeCount:          frees,
+		HeapObjects:        heapObjects,
+		StartGoroutines:    startG,
+		PeakGoroutines:     peakG,
+		EndGoroutines:      endG,
+		PktP50LatencyNs:    prof.PacketLatency.P50Ns,
+		PktP95LatencyNs:    prof.PacketLatency.P95Ns,
+		PktP99LatencyNs:    prof.PacketLatency.P99Ns,
+		PktMaxLatencyNs:    prof.PacketLatency.MaxNs,
+		ChunkP99LatencyNs:  prof.ChunkLatency.P99Ns,
+		Status:             status,
 	}
 }
 
@@ -230,8 +321,24 @@ func (s TransferStats) toCSVRow() []string {
 		fmt.Sprintf("%d", s.MemSys/(1024*1024)),
 		fmt.Sprintf("%d", s.MemHeapIdle/(1024*1024)),
 		fmt.Sprintf("%d", s.GCCount),
+		fmt.Sprintf("%d", s.PauseTotalNs),
+		fmt.Sprintf("%d", s.PauseP99Ns),
+		fmt.Sprintf("%d", s.MaxPauseNs),
+		fmt.Sprintf("%.2f", s.PauseStdDevNs),
+		fmt.Sprintf("%.6f", s.GCCPUFraction),
 		fmt.Sprintf("%d", s.MallocCount),
+		fmt.Sprintf("%d", s.FreeCount),
 		fmt.Sprintf("%d", s.HeapObjects),
+		fmt.Sprintf("%d", s.StartGoroutines),
+		fmt.Sprintf("%d", s.PeakGoroutines),
+		fmt.Sprintf("%d", s.EndGoroutines),
+		fmt.Sprintf("%d", s.MemPeakSampledHeap),
+		fmt.Sprintf("%d", s.MemHeapInuse),
+		fmt.Sprintf("%d", s.PktP50LatencyNs),
+		fmt.Sprintf("%d", s.PktP95LatencyNs),
+		fmt.Sprintf("%d", s.PktP99LatencyNs),
+		fmt.Sprintf("%d", s.PktMaxLatencyNs),
+		fmt.Sprintf("%d", s.ChunkP99LatencyNs),
 		s.Status,
 	}
 }

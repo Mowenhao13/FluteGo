@@ -2024,6 +2024,15 @@
       }
 
       document.getElementById('diag-title').textContent = `分片接收诊断 — ${item.fileName} (FDT #${item.fdtId})`;
+      const prof = item.profile || null;
+      const fmtNs = ns => {
+        if (!ns || ns <= 0) return '0 µs';
+        if (ns < 1000) return ns + ' ns';
+        if (ns < 1000000) return (ns / 1000).toFixed(1) + ' µs';
+        return (ns / 1000000).toFixed(2) + ' ms';
+      };
+      const fmtMB = b => b ? (b / (1024 * 1024)).toFixed(2) + ' MB' : '0 MB';
+
       summaryEl.innerHTML = `
         <div class="diag-stat-card">
           <div class="diag-stat-label">分片进度</div>
@@ -2041,6 +2050,23 @@
           <div class="diag-stat-label">SM3 摘要</div>
           <div class="diag-stat-val">${escHtml(item.sm3 || '—')}</div>
         </div>
+        ${prof ? `
+        <div class="diag-stat-card">
+          <div class="diag-stat-label">单包尾延迟 (P50 / P95 / P99 / Max)</div>
+          <div class="diag-stat-val" data-testid="diag-tail-latency">${fmtNs(prof.packetLatency?.p50Ns)} / ${fmtNs(prof.packetLatency?.p95Ns)} / ${fmtNs(prof.packetLatency?.p99Ns)} / ${fmtNs(prof.packetLatency?.maxNs)}</div>
+        </div>
+        <div class="diag-stat-card">
+          <div class="diag-stat-label">GC 回收与抖动 (NumGC / P99 / StdDev / Max)</div>
+          <div class="diag-stat-val" data-testid="diag-gc-jitter">${prof.runtime?.numGC ?? 0} 次 / ${fmtNs(prof.runtime?.pauseP99Ns)} / ${fmtNs(Math.round(prof.runtime?.pauseStdDevNs || 0))} / ${fmtNs(prof.runtime?.pauseMaxNs)}</div>
+        </div>
+        <div class="diag-stat-card">
+          <div class="diag-stat-label">Goroutine 并发 (Start / Peak / End)</div>
+          <div class="diag-stat-val" data-testid="diag-goroutines">${prof.runtime?.startGoroutines ?? 0} / ${prof.runtime?.peakGoroutines ?? 0} / ${prof.runtime?.endGoroutines ?? 0}</div>
+        </div>
+        <div class="diag-stat-card">
+          <div class="diag-stat-label">堆内存与对象分配 (PeakHeap / TotalAlloc / 分配对象数)</div>
+          <div class="diag-stat-val" data-testid="diag-heap-alloc">${fmtMB(prof.runtime?.peakHeapAllocBytes)} / ${fmtMB(prof.runtime?.totalAllocBytes)} / ${(prof.runtime?.allocObjects ?? 0).toLocaleString()}</div>
+        </div>` : ''}
       `;
 
       const chunks = item.chunks || [];

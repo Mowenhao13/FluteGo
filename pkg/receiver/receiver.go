@@ -14,6 +14,7 @@ import (
 	"FluteGo/pkg/decoder"
 	"FluteGo/pkg/io"
 	"FluteGo/pkg/meta"
+	"FluteGo/pkg/metrics"
 	"FluteGo/pkg/pool"
 	"FluteGo/pkg/ringbuf"
 	"FluteGo/pkg/sock"
@@ -131,6 +132,10 @@ type Receiver struct {
 	priority     string
 	encrypted    bool
 	chunkDiags   []chunkDiagAtomic
+	profiler     *metrics.TransferProfiler
+	profileOnce  sync.Once
+	profileRep   metrics.ProfileReport
+	profileReady atomic.Bool
 	// 统计
 	currWritten   int64     // 当前已写入字节数
 	totalReceived int64     // 总共接收字节数（网络层，含 LCT 头部）
@@ -155,17 +160,19 @@ type Receiver struct {
 }
 
 type chunkDiagAtomic struct {
-	expectedSymbols    uint16
-	receivedSymbols    atomic.Int32
-	decoded            atomic.Bool
-	recovered          atomic.Bool
-	lastPacketUnixNano atomic.Int64
+	expectedSymbols     uint16
+	receivedSymbols     atomic.Int32
+	decoded             atomic.Bool
+	recovered           atomic.Bool
+	firstPacketUnixNano atomic.Int64
+	lastPacketUnixNano  atomic.Int64
 }
 
 // queuedPacket 包装数据包及其来源 pool，用于在处理完成后归还缓冲区。
 type queuedPacket struct {
-	data []byte
-	pool *ringbuf.ByteRingPool // nil 表示非池化缓冲区（如 orphan buffer），无需归还
+	data   []byte
+	pool   *ringbuf.ByteRingPool // nil 表示非池化缓冲区（如 orphan buffer），无需归还
+	recvAt int64
 }
 
 // PacketPool 是接收端共享的包缓冲区 RingBuffer 池，供 startFileDataListener 使用。
@@ -400,6 +407,7 @@ func newReceiver(outFilePath string, config decoder.DecoderConfig, fdtID uint8, 
 		sigVerified:     "none",
 		priority:        "medium",
 		chunkDiags:      chunkDiags,
+		profiler:        metrics.NewTransferProfiler(50 * time.Millisecond),
 		finishChan:      make(chan struct{}),
 		OnComplete:      nil,
 		dataChan:        make(chan *WriteRequest, 10240), // 初始化缓冲通道（增大以容纳高吞吐场景下大量回调）
@@ -482,6 +490,32 @@ func (r *Receiver) GetChunkSummary() (done, total, recovered uint32) {
 	return atomic.LoadUint32(&r.finishedChunks), r.expectedChunks, r.getRecoveredCount()
 }
 
+// FinishProfile 停止性能采样并返回完整的 P99 尾延迟、GC 抖动、goroutine 与堆对象报告（幂等）。
+func (r *Receiver) FinishProfile() metrics.ProfileReport {
+	r.profileOnce.Do(func() {
+		if r.profiler != nil {
+			r.profileRep = r.profiler.Finish()
+			r.profileReady.Store(true)
+		}
+	})
+	return r.profileRep
+}
+
+// GetLiveProfile 返回当前已采集的延迟直方图（若已完成则返回完整报告）。
+func (r *Receiver) GetLiveProfile() metrics.ProfileReport {
+	if r.profileReady.Load() {
+		return r.profileRep
+	}
+	if r.profiler == nil {
+		return metrics.ProfileReport{}
+	}
+	return metrics.ProfileReport{
+		PacketLatency: r.profiler.PacketHist.Snapshot(),
+		ChunkLatency:  r.profiler.ChunkHist.Snapshot(),
+		QueueLatency:  r.profiler.QueueHist.Snapshot(),
+	}
+}
+
 // startPacketLoop 启动异步数据包消费循环
 // 从 packetChan 读取 queuedPacket 并调用 processPacket 处理，避免阻塞接收主循环。
 // 使用多个 goroutine 并行处理，提高高吞吐下的解码吞吐量。
@@ -500,6 +534,9 @@ func (r *Receiver) startPacketLoop() {
 			defer r.packetWg.Done()
 			for qp := range r.packetChan {
 				r.processPacket(context.Background(), nil, qp.data)
+				if r.profiler != nil && qp.recvAt > 0 {
+					r.profiler.RecordPacketNs(time.Now().UnixNano() - qp.recvAt)
+				}
 				// 归还池化缓冲区
 				if qp.pool != nil {
 					qp.pool.Put(qp.data[:cap(qp.data)])
@@ -520,6 +557,7 @@ func (r *Receiver) EnqueuePacket(ctx context.Context, data []byte) error {
 // 使用带超时的阻塞式入队，避免高吞吐下大量丢包。
 // NoCode 模式下丢一个包就导致 chunk 不完整，因此不能静默丢弃。
 func (r *Receiver) EnqueuePooledPacket(ctx context.Context, data []byte, pool *ringbuf.ByteRingPool) error {
+	nowNs := time.Now().UnixNano()
 	select {
 	case <-r.closed:
 		// 接收器已关闭，丢弃数据包
@@ -527,7 +565,7 @@ func (r *Receiver) EnqueuePooledPacket(ctx context.Context, data []byte, pool *r
 			pool.Put(data[:cap(data)])
 		}
 		return fmt.Errorf("receiver closed for fdtID=%d", r.fdtID)
-	case r.packetChan <- queuedPacket{data: data, pool: pool}:
+	case r.packetChan <- queuedPacket{data: data, pool: pool, recvAt: nowNs}:
 		return nil
 	case <-time.After(500 * time.Millisecond):
 		// 超时丢弃，防止完全阻塞接收主循环
@@ -584,6 +622,11 @@ func (r *Receiver) startWriterLoop() {
 				// 更新写入统计
 				atomic.AddInt64(&r.currWritten, int64(len(req.Data)))
 				chunkIdx := req.ChunkIdx
+				if r.profiler != nil && int(chunkIdx) < len(r.chunkDiags) {
+					if firstNs := r.chunkDiags[chunkIdx].firstPacketUnixNano.Load(); firstNs > 0 {
+						r.profiler.RecordChunkNs(time.Now().UnixNano() - firstNs)
+					}
+				}
 
 				// 回收写入请求对象
 				req.Data = nil
@@ -1216,8 +1259,12 @@ func (r *Receiver) processPacket(ctx context.Context, msck *sock.MsSocket, data 
 	symbolIdx := lctHeader.SymbolID
 
 	if int(chunkIdx) < len(r.chunkDiags) {
+		nowNs := time.Now().UnixNano()
 		r.chunkDiags[chunkIdx].receivedSymbols.Add(1)
-		r.chunkDiags[chunkIdx].lastPacketUnixNano.Store(time.Now().UnixNano())
+		if r.chunkDiags[chunkIdx].firstPacketUnixNano.Load() == 0 {
+			r.chunkDiags[chunkIdx].firstPacketUnixNano.CompareAndSwap(0, nowNs)
+		}
+		r.chunkDiags[chunkIdx].lastPacketUnixNano.Store(nowNs)
 	}
 
 	// 标记接收开始（第一次有效数据）
@@ -1322,6 +1369,7 @@ func (r *Receiver) Close() {
 	// 同步文件系统并关闭文件
 	r.outputFile.Sync()
 	r.outputFile.Close()
+	r.FinishProfile()
 }
 
 // getRecoveredCount extracts RaptorQ recovery count from the decoder.

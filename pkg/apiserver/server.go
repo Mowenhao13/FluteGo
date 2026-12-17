@@ -1,6 +1,7 @@
 package apiserver
 
 import (
+	"FluteGo/pkg/metrics"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -98,9 +99,10 @@ type TransferDiagnostics struct {
 	ChunksRecovered uint32            `json:"chunksRecovered"`
 	LastPacketTime  string            `json:"lastPacketTime"`
 	SigVerified     string            `json:"sigVerified"`
-	SM3             string            `json:"sm3"`
-	Encrypted       bool              `json:"encrypted"`
-	Chunks          []ChunkDiagnostic `json:"chunks"`
+	SM3             string                 `json:"sm3"`
+	Encrypted       bool                   `json:"encrypted"`
+	Profile         *metrics.ProfileReport `json:"profile,omitempty"`
+	Chunks          []ChunkDiagnostic      `json:"chunks"`
 }
 
 // DiagnosticsResponse is returned by GET /api/diagnostics.

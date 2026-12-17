@@ -12,6 +12,7 @@ import (
 	flutecrypto "FluteGo/pkg/crypto"
 	"FluteGo/pkg/encoder"
 	"FluteGo/pkg/meta"
+	"FluteGo/pkg/metrics"
 	pool "FluteGo/pkg/pool"
 	"FluteGo/pkg/ringbuf"
 	"FluteGo/pkg/scheduler"
@@ -81,6 +82,18 @@ type Sender struct {
 	lastPoolStats        ringbuf.Stats
 	lastSchedStats       scheduler.DynamicPoolStats
 	lastGCDelta          SenderGCStats
+	profiler             *metrics.TransferProfiler
+	lastProfile          metrics.ProfileReport
+}
+
+// SetProfiler 零侵入注入自定义性能/尾延迟/GC 采样器。
+func (s *Sender) SetProfiler(p *metrics.TransferProfiler) {
+	s.profiler = p
+}
+
+// ProfileReport 返回最近一次发送的 P99 尾延迟、GC 抖动、goroutine 与堆对象分配报告。
+func (s *Sender) ProfileReport() metrics.ProfileReport {
+	return s.lastProfile
 }
 
 // SenderGCStats 记录单次发送过程中的 GC 与内存抖动统计。
@@ -426,13 +439,14 @@ func CreateRateLimiter(limitMbps float64, maxPacketSize int) (*rate.Limiter, int
 }
 
 type sendTask struct {
-	chunkIdx uint32
-	symbolID uint32
-	buf      []byte
+	chunkIdx   uint32
+	symbolID   uint32
+	buf        []byte
+	enqueuedAt int64
 }
 
 // processSendTask 异步处理发送任务
-func (s *Sender) processSendTask(sck *sock.MsSocket, bufPool *ringbuf.ByteRingPool, task sendTask) {
+func (s *Sender) processSendTask(sck *sock.MsSocket, bufPool *ringbuf.ByteRingPool, profiler *metrics.TransferProfiler, task sendTask) {
 	buf := task.buf
 	chunkIdx := task.chunkIdx
 	symbolID := task.symbolID
@@ -469,7 +483,11 @@ func (s *Sender) processSendTask(sck *sock.MsSocket, bufPool *ringbuf.ByteRingPo
 	}
 	// 标记连接已使用
 	sck.MarkSent()
-	atomic.StoreInt64(&s.lastPacketUnixNano, time.Now().UnixNano())
+	nowNs := time.Now().UnixNano()
+	atomic.StoreInt64(&s.lastPacketUnixNano, nowNs)
+	if profiler != nil && task.enqueuedAt > 0 {
+		profiler.RecordPacketNs(nowNs - task.enqueuedAt)
+	}
 
 	// 标记发送开始（第一次成功写）
 	if atomic.CompareAndSwapInt32(&s.sendStarted, 0, 1) {
@@ -553,8 +571,10 @@ func (s *Sender) GetTotalBytesToSend() int64 {
 //   - 连接池：复用网络连接
 //   - 缓冲区池：减少内存分配开销
 func (s *Sender) Start(ctx context.Context) error {
-	var memStatsStart runtime.MemStats
-	runtime.ReadMemStats(&memStatsStart)
+	profiler := s.profiler
+	if profiler == nil {
+		profiler = metrics.NewTransferProfiler(50 * time.Millisecond)
+	}
 
 	// 获取全局连接池
 	p := pool.GetConnPool()
@@ -615,6 +635,9 @@ func (s *Sender) Start(ctx context.Context) error {
 			WarmIdleWorkers:   -1,
 			UseBacklogScaling: true,
 			CleanPeriod:       200 * time.Millisecond,
+		},
+		OnTaskTiming: func(queueWait, _ time.Duration) {
+			profiler.RecordQueueWaitNs(queueWait.Nanoseconds())
 		},
 	})
 	defer dynPool.Close()
@@ -701,9 +724,9 @@ func (s *Sender) Start(ctx context.Context) error {
 			bufPool.Put(buf[:cap(buf)])
 			return fmt.Errorf("fatal send error")
 		}
-		task := sendTask{chunkIdx: chunkIdx, symbolID: symbolID, buf: buf}
+		task := sendTask{chunkIdx: chunkIdx, symbolID: symbolID, buf: buf, enqueuedAt: time.Now().UnixNano()}
 		if subErr := dynPool.SubmitCtx(ctx, func() error {
-			s.processSendTask(conn, bufPool, task)
+			s.processSendTask(conn, bufPool, profiler, task)
 			return nil
 		}); subErr != nil {
 			bufPool.Put(buf[:cap(buf)])
@@ -815,34 +838,22 @@ func (s *Sender) Start(ctx context.Context) error {
 			)
 		}
 
-		// Memory & GC Profile (含 GC 次数与停顿抖动)
-		var memStatsEnd runtime.MemStats
-		runtime.ReadMemStats(&memStatsEnd)
-		var maxPauseNs uint64
-		numGC := memStatsEnd.NumGC - memStatsStart.NumGC
-		if numGC > 0 {
-			n := int(numGC)
-			if n > 256 {
-				n = 256
-			}
-			for i := 0; i < n; i++ {
-				idx := (memStatsEnd.NumGC - 1 - uint32(i)) % 256
-				if memStatsEnd.PauseNs[idx] > maxPauseNs {
-					maxPauseNs = memStatsEnd.PauseNs[idx]
-				}
-			}
-		}
+		// 零侵入运行时指标汇总（尾延迟 P99、GC 抖动、Goroutine 与堆对象分配）
+		rep := profiler.Finish()
+		s.lastProfile = rep
 		s.lastGCDelta = SenderGCStats{
-			NumGC:        numGC,
-			PauseTotalNs: memStatsEnd.PauseTotalNs - memStatsStart.PauseTotalNs,
-			MaxPauseNs:   maxPauseNs,
-			HeapAlloc:    memStatsEnd.HeapAlloc,
-			TotalAlloc:   memStatsEnd.TotalAlloc - memStatsStart.TotalAlloc,
-			Sys:          memStatsEnd.Sys,
+			NumGC:        rep.Runtime.NumGC,
+			PauseTotalNs: rep.Runtime.PauseTotalNs,
+			MaxPauseNs:   rep.Runtime.PauseMaxNs,
+			HeapAlloc:    rep.Runtime.HeapAllocBytes,
+			TotalAlloc:   rep.Runtime.TotalAllocBytes,
+			Sys:          rep.Runtime.SysBytes,
 			Duration:     dur,
 			Throughput:   mbps,
 			Goodput:      goodput,
 		}
+	} else {
+		s.lastProfile = profiler.Finish()
 	}
 	return err
 }

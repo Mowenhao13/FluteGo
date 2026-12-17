@@ -1057,12 +1057,26 @@ func runCLISender(destIP, filePath, fecType string, fid uint8,
 	log.Printf("[CLI] Duration: %v, Throughput (payload): %.2f Mbps", duration, mbps)
 
 	gc := s.GCStats()
+	prof := s.ProfileReport()
 	poolSt := s.PoolStats()
 	schedSt := s.SchedulerStats()
 	if gcStats {
-		log.Printf("[CLI-GC] Sender GC: NumGC=%d, PauseTotalNs=%d (%.3fms), MaxPauseNs=%d (%.3fms), HeapAlloc=%.2fMB, TotalAlloc=%.2fMB, Sys=%.2fMB",
-			gc.NumGC, gc.PauseTotalNs, float64(gc.PauseTotalNs)/1e6, gc.MaxPauseNs, float64(gc.MaxPauseNs)/1e6,
-			float64(gc.HeapAlloc)/(1024*1024), float64(gc.TotalAlloc)/(1024*1024), float64(gc.Sys)/(1024*1024))
+		rt := prof.Runtime
+		pl := prof.PacketLatency
+		ql := prof.QueueLatency
+		log.Printf("[CLI-LATENCY] Sender PacketLatency(ns): Count=%d Min=%d Mean=%.0f P50=%d P95=%d P99=%d P999=%d Max=%d",
+			pl.Count, pl.MinNs, pl.MeanNs, pl.P50Ns, pl.P95Ns, pl.P99Ns, pl.P999Ns, pl.MaxNs)
+		log.Printf("[CLI-QUEUE-LATENCY] Sender AgilePoolQueueWait(ns): Count=%d P50=%d P95=%d P99=%d Max=%d",
+			ql.Count, ql.P50Ns, ql.P95Ns, ql.P99Ns, ql.MaxNs)
+		log.Printf("[CLI-GC] Sender GC & Jitter: NumGC=%d, PauseTotal=%.3fms, PauseP50=%.3fms, PauseP95=%.3fms, PauseP99=%.3fms, PauseMax=%.3fms, PauseStdDev=%.3fms, GCCPUFraction=%.4f",
+			rt.NumGC, float64(rt.PauseTotalNs)/1e6, float64(rt.PauseP50Ns)/1e6, float64(rt.PauseP95Ns)/1e6,
+			float64(rt.PauseP99Ns)/1e6, float64(rt.PauseMaxNs)/1e6, rt.PauseStdDevNs/1e6, rt.GCCPUFraction)
+		log.Printf("[CLI-GOROUTINE] Sender Goroutines: Start=%d, Peak=%d, End=%d, Delta=%+d",
+			rt.StartGoroutines, rt.PeakGoroutines, rt.EndGoroutines, rt.GoroutineDelta)
+		log.Printf("[CLI-HEAP] Sender Heap & Allocs: HeapAlloc=%.2fMB, PeakHeap=%.2fMB, HeapInuse=%.2fMB, Sys=%.2fMB, TotalAlloc=%.2fMB (%.2fMB/s), AllocObjs=%d (%.0f/s), FreeObjs=%d, LiveObjs=%d",
+			float64(rt.HeapAllocBytes)/(1024*1024), float64(rt.PeakHeapAllocBytes)/(1024*1024), float64(rt.HeapInuseBytes)/(1024*1024),
+			float64(rt.SysBytes)/(1024*1024), float64(rt.TotalAllocBytes)/(1024*1024), rt.AllocBytesPerSec/(1024*1024),
+			rt.AllocObjects, rt.AllocObjectsPerSec, rt.FreeObjects, rt.LiveObjects)
 		log.Printf("[CLI-RingBuf] Sender RingBuffer: Cap=%d, BufSize=%d, Hits=%d, Misses=%d, Puts=%d, Drops=%d",
 			poolSt.Capacity, poolSt.BufSize, poolSt.Hits, poolSt.Misses, poolSt.Puts, poolSt.Drops)
 		log.Printf("[CLI-agilePool] Sender DynamicPool: Submitted=%d, Completed=%d, Rejected=%d, WorkerCreated=%d, RunningWorkers=%d, ScalerTarget=%d",

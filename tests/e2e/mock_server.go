@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"FluteGo/pkg/apiserver"
+	"FluteGo/pkg/metrics"
 )
 
 func main() {
@@ -214,6 +215,16 @@ func buildReceiverServer(port int, htmlBytes []byte) *apiserver.Server {
 				{ChunkIndex: 2, SymbolsReceived: 1000, SymbolsNeeded: 1000, RepairUsed: 0, Status: "decoded"},
 				{ChunkIndex: 3, SymbolsReceived: 1002, SymbolsNeeded: 1000, RepairUsed: 9, Status: "recovered"},
 			}
+			mockProf := &metrics.ProfileReport{
+				PacketLatency: metrics.LatencySummary{
+					Count: 4000, MinNs: 1200, MeanNs: 18500, P50Ns: 14000, P95Ns: 62000, P99Ns: 145000, P999Ns: 410000, MaxNs: 980000,
+				},
+				Runtime: metrics.RuntimeReport{
+					StartGoroutines: 18, PeakGoroutines: 34, EndGoroutines: 19,
+					NumGC: 3, PauseP99Ns: 420000, PauseStdDevNs: 85000, PauseMaxNs: 450000,
+					PeakHeapAllocBytes: 24 * 1024 * 1024, TotalAllocBytes: 48 * 1024 * 1024, AllocObjects: 12500,
+				},
+			}
 			out = append(out, apiserver.TransferDiagnostics{
 				FdtID:           r.FdtID,
 				FileName:        r.FileName,
@@ -225,6 +236,7 @@ func buildReceiverServer(port int, htmlBytes []byte) *apiserver.Server {
 				SigVerified:     r.SigVerified,
 				SM3:             r.SM3,
 				Encrypted:       r.Encrypted,
+				Profile:         mockProf,
 				Chunks:          chunks,
 			})
 		}

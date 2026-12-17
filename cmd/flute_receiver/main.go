@@ -106,10 +106,23 @@ func runCLIReceiver(destIP, saveDir string, csvEnabled bool, sm4KeyHex, sm2PubHe
 			diag.FdtID, diag.FileName, diag.Status, diag.ChunksDone, diag.ChunksTotal, diag.ChunksRecovered,
 			diag.SM3Verified, diag.SigVerified, diag.Encrypted, diag.Stats.ThroughputMbps)
 		if gcStats {
-			log.Printf("[CLI-GC] Receiver GC: NumGC=%d, PauseTotalNs=%d (%.3fms), MaxPauseNs=%d (%.3fms), HeapAlloc=%.2fMB, TotalAlloc=%.2fMB, Sys=%.2fMB",
-				diag.Stats.GCCount, diag.Stats.PauseTotalNs, float64(diag.Stats.PauseTotalNs)/1e6,
-				diag.Stats.MaxPauseNs, float64(diag.Stats.MaxPauseNs)/1e6,
-				float64(diag.Stats.MemPeakHeap)/(1024*1024), float64(diag.Stats.MemTotalAlloc)/(1024*1024), float64(diag.Stats.MemSys)/(1024*1024))
+			prof := diag.Profile
+			rt := prof.Runtime
+			pl := prof.PacketLatency
+			cl := prof.ChunkLatency
+			log.Printf("[CLI-LATENCY] Receiver PacketLatency(ns): Count=%d Min=%d Mean=%.0f P50=%d P95=%d P99=%d P999=%d Max=%d",
+				pl.Count, pl.MinNs, pl.MeanNs, pl.P50Ns, pl.P95Ns, pl.P99Ns, pl.P999Ns, pl.MaxNs)
+			log.Printf("[CLI-CHUNK-LATENCY] Receiver ChunkDecodeWrite(ms): Count=%d P50=%.3f P95=%.3f P99=%.3f Max=%.3f",
+				cl.Count, float64(cl.P50Ns)/1e6, float64(cl.P95Ns)/1e6, float64(cl.P99Ns)/1e6, float64(cl.MaxNs)/1e6)
+			log.Printf("[CLI-GC] Receiver GC & Jitter: NumGC=%d, PauseTotal=%.3fms, PauseP50=%.3fms, PauseP95=%.3fms, PauseP99=%.3fms, PauseMax=%.3fms, PauseStdDev=%.3fms, GCCPUFraction=%.4f",
+				rt.NumGC, float64(rt.PauseTotalNs)/1e6, float64(rt.PauseP50Ns)/1e6, float64(rt.PauseP95Ns)/1e6,
+				float64(rt.PauseP99Ns)/1e6, float64(rt.PauseMaxNs)/1e6, rt.PauseStdDevNs/1e6, rt.GCCPUFraction)
+			log.Printf("[CLI-GOROUTINE] Receiver Goroutines: Start=%d, Peak=%d, End=%d, Delta=%+d",
+				rt.StartGoroutines, rt.PeakGoroutines, rt.EndGoroutines, rt.GoroutineDelta)
+			log.Printf("[CLI-HEAP] Receiver Heap & Allocs: HeapAlloc=%.2fMB, PeakHeap=%.2fMB, HeapInuse=%.2fMB, Sys=%.2fMB, TotalAlloc=%.2fMB (%.2fMB/s), AllocObjs=%d (%.0f/s), FreeObjs=%d, LiveObjs=%d",
+				float64(rt.HeapAllocBytes)/(1024*1024), float64(rt.PeakHeapAllocBytes)/(1024*1024), float64(rt.HeapInuseBytes)/(1024*1024),
+				float64(rt.SysBytes)/(1024*1024), float64(rt.TotalAllocBytes)/(1024*1024), rt.AllocBytesPerSec/(1024*1024),
+				rt.AllocObjects, rt.AllocObjectsPerSec, rt.FreeObjects, rt.LiveObjects)
 			ps := receiver.PacketPool.Stats()
 			log.Printf("[CLI-RingBuf] Receiver PacketPool: Cap=%d, BufSize=%d, Hits=%d, Misses=%d, Puts=%d, Drops=%d",
 				ps.Capacity, ps.BufSize, ps.Hits, ps.Misses, ps.Puts, ps.Drops)
@@ -328,6 +341,7 @@ func main() {
 			if sm3Val == "" {
 				sm3Val = d.ExpectedSM3
 			}
+			profCopy := d.Profile
 			out = append(out, apiserver.TransferDiagnostics{
 				FdtID:           d.FdtID,
 				FileName:        d.FileName,
@@ -339,6 +353,7 @@ func main() {
 				SigVerified:     d.SigVerified,
 				SM3:             sm3Val,
 				Encrypted:       d.Encrypted,
+				Profile:         &profCopy,
 				Chunks:          chunks,
 			})
 		}
