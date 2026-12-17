@@ -178,6 +178,10 @@ type Config struct {
 
 	// ErrorHandler is invoked if a scheduled task returns a non-nil error.
 	ErrorHandler func(priority Priority, err error)
+
+	// OnTaskTiming is an optional zero-intrusion observer invoked with queue-wait
+	// and execution durations when a task finishes.
+	OnTaskTiming func(priority Priority, queueWait, execDur time.Duration)
 }
 
 // Stats holds point-in-time metrics for PriorityScheduler and its underlying agilePool.
@@ -198,8 +202,9 @@ type Stats struct {
 }
 
 type scheduledTask struct {
-	fn       func() error
-	priority Priority
+	fn          func() error
+	priority    Priority
+	submittedAt time.Time
 }
 
 // PriorityScheduler implements a 3-level strict priority scheduler
@@ -281,7 +286,11 @@ func (s *PriorityScheduler) Submit(priority Priority, fn func() error) error {
 
 	s.submitted.Add(1)
 	s.pending++
-	task := scheduledTask{fn: fn, priority: priority}
+	var subAt time.Time
+	if s.cfg.OnTaskTiming != nil {
+		subAt = time.Now()
+	}
+	task := scheduledTask{fn: fn, priority: priority, submittedAt: subAt}
 	switch priority {
 	case PriorityHigh:
 		s.highQ.Push(task)
@@ -323,7 +332,16 @@ func (s *PriorityScheduler) popNextLocked() (scheduledTask, bool) {
 func (s *PriorityScheduler) dispatchToPool(t scheduledTask) {
 	s.pool.Submit(agilepool.NewTask(func() error {
 		defer s.onTaskComplete()
+		var startedAt time.Time
+		var queueWait time.Duration
+		if s.cfg.OnTaskTiming != nil && !t.submittedAt.IsZero() {
+			startedAt = time.Now()
+			queueWait = startedAt.Sub(t.submittedAt)
+		}
 		err := t.fn()
+		if s.cfg.OnTaskTiming != nil && !startedAt.IsZero() {
+			s.cfg.OnTaskTiming(t.priority, queueWait, time.Since(startedAt))
+		}
 		if err != nil && s.cfg.ErrorHandler != nil {
 			s.cfg.ErrorHandler(t.priority, err)
 		}
@@ -441,6 +459,7 @@ func (s *PriorityScheduler) RawPool() *agilepool.Pool {
 type DynamicPoolConfig struct {
 	PoolOptions
 	ErrorHandler func(err error)
+	OnTaskTiming func(queueWait, execDur time.Duration)
 }
 
 // DynamicPoolStats holds metrics for DynamicPool.
@@ -478,9 +497,22 @@ func NewDynamicPool(cfg DynamicPoolConfig) *DynamicPool {
 }
 
 func (d *DynamicPool) wrapTask(fn func() error) agilepool.Task {
+	var subAt time.Time
+	if d.cfg.OnTaskTiming != nil {
+		subAt = time.Now()
+	}
 	return agilepool.NewTask(func() error {
 		defer d.completed.Add(1)
+		var startedAt time.Time
+		var queueWait time.Duration
+		if d.cfg.OnTaskTiming != nil && !subAt.IsZero() {
+			startedAt = time.Now()
+			queueWait = startedAt.Sub(subAt)
+		}
 		err := fn()
+		if d.cfg.OnTaskTiming != nil && !startedAt.IsZero() {
+			d.cfg.OnTaskTiming(queueWait, time.Since(startedAt))
+		}
 		if err != nil && d.cfg.ErrorHandler != nil {
 			d.cfg.ErrorHandler(err)
 		}
